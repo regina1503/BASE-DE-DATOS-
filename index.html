@@ -482,6 +482,11 @@
   </div>
 </div>
 
+<div id="lockOverlay" hidden style="position:fixed;inset:0;z-index:9999;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:24px;">
+  <div id="lockBody" style="width:100%;max-width:320px;text-align:center;"></div>
+</div>
+<style>#lockOverlay[hidden]{display:none !important;}</style>
+
 <div class="modal-overlay" id="viewerOverlay" hidden>
   <div class="modal" role="dialog" aria-modal="true">
     <div class="modal-head">
@@ -834,6 +839,79 @@
   function joinLabels(arr){
     return arr.length>1 ? arr.slice(0,-1).join(', ')+' y '+arr[arr.length-1] : (arr[0]||'');
   }
+  /* ============ PLAZOS DE ENTREGA ============
+     Cuenta desde el día de la visita (cuando se registra el trabajo de campo):
+       - Prioridad Alta (urgente): 24 horas.
+       - Media / Baja (normal): 5 días.
+     Al registrar el trabajo de campo se pregunta "¿Necesitas más días?".
+     Las órdenes que ya pasaron por campo antes de que existiera esto y
+     llevan más de 10 días sin plazo, piden que alguien les ponga uno.
+     El plazo se cumple cuando la orden queda lista para entregar al cliente
+     (o ya entregada). */
+  const DUE_DAYS_NORMAL = 5;
+  const DUE_HOURS_URGENT = 24;
+  const DUE_OLD_DAYS = 10;
+  const DUE_DONE_STAGES = ['porEntregar','entregada'];
+  /* Concreto (probetas a 7, 14 y 28 días): no aplica el plazo de 5 días;
+     quien registra el trabajo de campo escribe la fecha de entrega. */
+  function isConcreteOrder(o){ return CONCRETE_SERVICE_REGEX.test((o && o.serviceType) || ''); }
+  function dateEndIso(ymd){ return ymd ? new Date(ymd+'T23:59').toISOString() : null; }
+  function isUrgentOrder(o){ return /alta|urgente/i.test((o && o.priority) || ''); }
+  function dueBaseText(o){ return isUrgentOrder(o) ? '24 horas (prioridad Alta)' : DUE_DAYS_NORMAL+' días'; }
+  function dueFrom(atIso, o, extraDays){
+    const d = new Date(atIso || Date.now());
+    if(isUrgentOrder(o)) d.setHours(d.getHours()+DUE_HOURS_URGENT);
+    else d.setDate(d.getDate()+DUE_DAYS_NORMAL);
+    d.setDate(d.getDate()+(Number(extraDays)||0));
+    return d.toISOString();
+  }
+  function fieldDoneAt(o){
+    const e = (o.events||[]).find(ev=>ev.stage==='campo');
+    return e ? e.at : null;
+  }
+  function dueReachedAt(o){
+    const e = (o.events||[]).find(ev=>DUE_DONE_STAGES.includes(ev.stage));
+    return e ? e.at : null;
+  }
+  function fmtDue(iso, o){
+    return isUrgentOrder(o) ? fmtDateTime(iso) : fmtDate(new Date(new Date(iso).getTime()-new Date(iso).getTimezoneOffset()*60000).toISOString().slice(0,10));
+  }
+  /* kind: 'met' | 'metLate' | 'late' | 'today' | 'soon' | 'ok' | 'missing' | null */
+  function dueStatus(o){
+    const reached = dueReachedAt(o);
+    if(reached){
+      if(!o.dueAt) return null;
+      return {kind: new Date(reached) <= new Date(o.dueAt) ? 'met' : 'metLate', dueAt:o.dueAt, reachedAt:reached};
+    }
+    let dueAt = o.dueAt, implicit = false;
+    if(!dueAt){
+      const fd = fieldDoneAt(o);
+      if(!fd) return null; // todavía no se hace el trabajo de campo
+      if(isConcreteOrder(o)) return {kind:'missing', since:daysSinceISO(fd), concrete:true};
+      if(daysSinceISO(fd) > DUE_OLD_DAYS) return {kind:'missing', since:daysSinceISO(fd)};
+      dueAt = dueFrom(fd, o); implicit = true;
+    }
+    const ms = new Date(dueAt).getTime() - Date.now();
+    const days = Math.ceil(Math.abs(ms)/86400000);
+    let kind = 'ok';
+    if(ms < 0) kind = 'late';
+    else if(ms < 86400000) kind = 'today';
+    else if(ms <= 2*86400000) kind = 'soon';
+    return {kind, dueAt, implicit, days, hours: Math.max(1, Math.ceil(Math.abs(ms)/3600000))};
+  }
+  function dueBadge(o){
+    const st = dueStatus(o);
+    if(!st) return '';
+    const c = {late:'var(--danger)', today:'var(--danger)', soon:'var(--warn)', missing:'var(--danger)', ok:'var(--ink-soft)', met:'var(--good)', metLate:'var(--warn)'}[st.kind];
+    let t = '';
+    if(st.kind==='missing') t = st.concrete ? '⚠️ Concreto sin fecha de entrega — agrégala' : '⚠️ Sin plazo de entrega — ponle uno';
+    else if(st.kind==='late') t = '🔴 Plazo vencido hace '+(st.days<=1 && st.hours<24 ? st.hours+' h' : st.days+' día'+(st.days===1?'':'s'));
+    else if(st.kind==='today') t = '⏰ Vence en '+st.hours+' h';
+    else if(st.kind==='soon') t = '🟠 Entrega: '+fmtDue(st.dueAt,o);
+    else if(st.kind==='ok') t = '⏱ Entrega: '+fmtDue(st.dueAt,o);
+    else return '';
+    return `<span style="color:${c};font-weight:600;">${t}</span>`;
+  }
   function daysSinceISO(iso){
     if(!iso) return 0;
     const d = new Date(iso);
@@ -862,6 +940,22 @@
      eliminar para siempre (automáticamente, ver purgeOldTrash()). */
   const TRASH_RETENTION_DAYS = 30;
   const SESSION_KEY     = 'cg_session_v1';
+  /* ---- Seguridad por si se pierde un celular ----
+     - La sesión del panel interno se cierra sola tras 4 horas sin usarla.
+     - Cada dispositivo tiene su propio PIN para abrir la página; se vuelve
+       a pedir al regresar a la página tras 5 minutos fuera de ella.
+     - Desde Accesos se puede cerrar la sesión en todos los dispositivos
+       (también pasa al cambiar la contraseña). */
+  const SESSION_IDLE_MS      = 4*60*60*1000;
+  const LOCK_AFTER_HIDDEN_MS = 5*60*1000;
+  const PIN_KEY              = 'cg_pin_v1';
+  const PIN_TRIES_KEY        = 'cg_pin_tries_v1';
+  const PIN_MAX_TRIES        = 5;
+  /* Cada dispositivo tiene un id al azar (no es el PIN ni nada personal)
+     para aparecer en la lista de Accesos y poder pedirle un PIN nuevo. */
+  const DEVICE_KEY           = 'cg_device_v1';
+  const DEVICES_CACHE_KEY    = 'cg_devices_v1';
+  const RESET_SEEN_KEY       = 'cg_reset_seen_v1';
   const PENDING_KEY     = 'cg_pending_v1';
   /* Identidad ligera de quien abre la página — NO es la sesión del panel
      interno, no otorga ningún permiso extra, solo sirve para mostrarle a
@@ -949,7 +1043,23 @@
   let authState = withDefaultNames(readJSON(AUTH_CACHE_KEY, null) || {passwordHash:null, names:[]});
   let accessLogEntries = readJSON(LOG_CACHE_KEY, []);
   let trashEntries = readJSON(TRASH_CACHE_KEY, []);
+  /* 'idle' = pasaron 4 h sin usarla; 'revoked' = alguien cerró la sesión
+     en todos los dispositivos (o cambió la contraseña) después de que
+     esta sesión se abrió. */
+  function sessionStaleReason(s){
+    if(!s || !s.name) return false;
+    const last = Date.parse(s.lastActive || s.at) || 0;
+    if(Date.now() - last > SESSION_IDLE_MS) return 'idle';
+    const rev = Date.parse(authState.revokedAt || '') || 0;
+    if(rev && (Date.parse(s.at) || 0) < rev) return 'revoked';
+    return false;
+  }
   let session = readJSON(SESSION_KEY, null);
+  let bootSessionEnded = sessionStaleReason(session);
+  if(bootSessionEnded){
+    session = null;
+    try{ localStorage.removeItem(SESSION_KEY); }catch(e){}
+  }
   let isAdmin = !!(session && session.name);
   let pendingOps = readJSON(PENDING_KEY, []);
   let pendingTabAfterLogin = null;
@@ -1187,6 +1297,8 @@
       COLLECTIONS.forEach(subscribeCol);
       subscribeAccessLog();
       subscribeAuth();
+      subscribeDevices();
+      reportDevice();
       subscribeSignals();
       subscribeTrash();
     } else {
@@ -1248,6 +1360,7 @@
         if(snap.exists){
           authState = withDefaultNames(snap.data());
           writeJSON(AUTH_CACHE_KEY, authState);
+          if(checkSessionValidity()) return;
           if(currentTab==='access') renderAll();
         }
       },
@@ -1261,8 +1374,23 @@
   }
   async function changePassword(newPw){
     const hash = await sha256(newPw);
-    authState = {...authState, passwordHash:hash, updatedAt:new Date().toISOString()};
+    const now = new Date().toISOString();
+    /* Cambiar la contraseña también cierra la sesión en todos los demás
+       dispositivos (por si uno se perdió). Esta sesión se queda abierta. */
+    authState = {...authState, passwordHash:hash, updatedAt:now, revokedAt:now};
+    keepThisSession(now);
     await persistAuth();
+  }
+  async function revokeAllSessions(){
+    const now = new Date().toISOString();
+    authState = {...authState, revokedAt:now};
+    keepThisSession(now);
+    await persistAuth();
+  }
+  function keepThisSession(now){
+    if(!session) return;
+    session = {...session, at:now, lastActive:now};
+    writeJSON(SESSION_KEY, session);
   }
   async function addRegisteredName(name){
     if(!name || (authState.names||[]).includes(name)) return;
@@ -1358,16 +1486,19 @@
     try{ localStorage.removeItem(SESSION_KEY); }catch(e){}
     currentTab = 'orders';
     renderAll();
+    reportDevice();
   }
   async function completeLogin(name){
     isAdmin = true;
-    session = {name, at:new Date().toISOString()};
+    const nowIso = new Date().toISOString();
+    session = {name, at:nowIso, lastActive:nowIso};
     writeJSON(SESSION_KEY, session);
     logAccess(name);
     sendSignal({kind:'access', name});
     currentTab = pendingTabAfterLogin || 'dashboard';
     pendingTabAfterLogin = null;
     renderAll();
+    reportDevice();
   }
   function renderLoginGate(){
     return `<div class="panel" style="max-width:380px;margin:32px auto;">
@@ -1447,6 +1578,7 @@
        su entrada; el panel interno sigue donde estaba. */
     if(wasRequired && name && !isAdmin) currentTab = 'attendance';
     renderAll();
+    reportDevice();
   }
   function renderViewerForm(){
     const names = authState.names || [];
@@ -2423,15 +2555,23 @@
     {label:'Trabajo de campo',     color: stageInfo('campo').color,        stages:['campo']},
     {label:'Laboratorio',          color: stageInfo('laboratorio').color,  stages:['laboratorio','analisis']},
     {label:'Gabinete (Regina Contreras)', color: stageInfo('gabinete').color, stages:['lista','gabinete']},
-    {label:'Lista para entregar al cliente', color: stageInfo('porEntregar').color, stages:['porEntregar']},
-    {label:'Entregada al cliente', color: stageInfo('entregada').color,    stages:['entregada']}
+    {label:'Lista para entregar al cliente (Claudia Torres)', color: stageInfo('porEntregar').color, stages:['porEntregar']},
+    {label:'Entregada al cliente (Claudia Torres)', color: stageInfo('entregada').color,    stages:['entregada']}
   ];
   /* Gabinete es trabajo de Regina Contreras Ruiz: mientras una orden está
      en Gabinete, aparece a su nombre (en lugar de quien la hizo en campo o
      laboratorio) y le sale en su agenda y en su carga de trabajo. */
   const GABINETE_OWNER = 'Regina Contreras Ruiz';
+  /* Después de Gabinete, la entrega al cliente es de Claudia Torres Sierra:
+     "Lista para entregar al cliente" y "Entregada al cliente" quedan a su
+     nombre. (Si a una orden entregada aún le faltan pruebas, el laboratorio
+     sigue viéndola como suya por esas pruebas — ver isMine.) */
+  const DELIVERY_OWNER = 'Claudia Torres Sierra';
   function orderOwner(o){
-    return (o.currentStage==='gabinete' || o.currentStage==='lista') ? GABINETE_OWNER : (o.assignedTo||'');
+    if(o.currentStage==='gabinete' || o.currentStage==='lista') return GABINETE_OWNER;
+    if(o.currentStage==='porEntregar') return DELIVERY_OWNER;
+    if(o.currentStage==='entregada') return labPending(o) ? (o.assignedTo||'') : DELIVERY_OWNER;
+    return o.assignedTo||'';
   }
   /* ¿La tengo asignada yo (quien la hace en campo/laboratorio)? Para muestras y pruebas. */
   function isAssigned(o){
@@ -2441,6 +2581,12 @@
     const owner = orderOwner(o);
     /* quien hace las pruebas sigue viendo la orden como suya mientras falten pruebas */
     if(labPending(o) && isAssigned(o)) return true;
+    /* A Claudia le toca todo lo que ya está listo para entregar (también
+       entregas parciales); lo ya entregado por completo deja de ser pendiente. */
+    if(viewerName && sameName(viewerName, DELIVERY_OWNER)){
+      if(toDeliverTests(o).length) return true;
+      if(o.currentStage==='entregada') return false;
+    }
     return !!(viewerName && owner && owner.trim().toLowerCase()===viewerName.trim().toLowerCase());
   }
 
@@ -2677,8 +2823,27 @@
           </div>
         </div>`).join('')}
       </div>` : '';
+    const dueList = state.orders.filter(o=>{ const st = dueStatus(o); return st && (st.kind==='missing' || st.kind==='late'); })
+      .filter(o=> !ordersFilterMine || isMine(o))
+      .sort((a,b)=> (dueStatus(a).kind==='missing'?0:1) - (dueStatus(b).kind==='missing'?0:1));
+    const duePanel = dueList.length ? `
+      <div class="panel">
+        <div class="panel-head" style="border-left:4px solid var(--danger);">
+          <h3>⏱ Órdenes sin plazo o con plazo vencido</h3>
+          <span class="badge-count">${dueList.length}</span>
+        </div>
+        <div class="row-sub" style="padding:0 18px 8px">Plazo desde el trabajo de campo: normal ${DUE_DAYS_NORMAL} días, Alta ${DUE_HOURS_URGENT} horas. Las que llevan más de ${DUE_OLD_DAYS} días sin plazo necesitan que alguien les ponga uno — ábrela y pícale a "Poner plazo de entrega".</div>
+        ${dueList.map(o=>`<div class="order-row" data-id="${o.id}">
+          <span class="order-row-folio">${esc(o.folio)||'—'}</span>
+          <div class="order-row-main">
+            <div class="order-row-client">${esc(o.client)}${o.project?' · '+esc(o.project):''}</div>
+            <div class="row-sub">${dueBadge(o)} · ${esc(stageLabel(o.currentStage))}${orderOwner(o)?' · 👷 '+esc(orderOwner(o)):''}</div>
+          </div>
+          <div class="order-row-meta"><span class="pill ${statusClass(o.priority)}">${esc(o.priority)||''}</span></div>
+        </div>`).join('')}
+      </div>` : '';
     const searchBox = `<div class="order-filter-bar"><input id="orderSearch" type="search" value="${esc(ordersSearchText)}" placeholder="🔎 Buscar orden por folio, cliente u obra…" style="flex:1;min-width:200px;padding:9px 12px;border:1px solid var(--border);border-radius:8px;font:inherit;background:var(--surface);color:var(--ink);"></div>`;
-    return syncBanner + filterBar + searchBox + readyPanel + sections.map(sec=>`
+    return syncBanner + filterBar + searchBox + duePanel + readyPanel + sections.map(sec=>`
       <div class="panel">
         <div class="panel-head" style="border-left:4px solid ${sec.group.color};">
           <h3>${sec.group.label}</h3>
@@ -2786,6 +2951,7 @@
     if(o.gabPrivNoEncuentro && viewerIsGabineteOwner()) subBits.push(`<span style="color:var(--warn);font-weight:600;">🔒 No la encuentro (privado)</span>`);
     if(o.gabFlag && GAB_FLAGS[o.gabFlag]) subBits.push(`<span style="color:var(--danger);font-weight:600;">⚠ Gabinete: ${GAB_FLAGS[o.gabFlag]}</span>`);
     if(deliverText(o)) subBits.push(`<span style="color:var(--good);font-weight:600;">📄 ${esc(deliverText(o))}</span>`);
+    if(dueBadge(o)) subBits.push(dueBadge(o));
     if(orderOwner(o)) subBits.push((isMine(o)?'⭐ ':'👷 ')+esc(orderOwner(o)));
     if(o.scheduledDate) subBits.push('📅 trabajo: '+(o.scheduledDate===TODAY?'<strong>hoy</strong>':fmtDate(o.scheduledDate))+schedTime(o));
     if(last) subBits.push(esc(last.person)+' · '+relDay(last.at.slice(0,10)));
@@ -3182,7 +3348,7 @@
       <div class="order-meta">
         <div class="row-title" style="font-size:15px">${esc(o.client)}${o.project?' · '+esc(o.project):''}</div>
         <div class="row-sub">${orderServices(o).length>1 ? orderServices(o).map((x,i)=>(i+1)+'. '+esc(x)).join('<br>') : esc(o.serviceType)||''}</div>
-        ${orderOwner(o)?`<div class="row-sub">👷 ${(o.currentStage==='gabinete'||o.currentStage==='lista')?'Gabinete a cargo de':'La hará'}: ${esc(orderOwner(o))}</div>`:''}
+        ${orderOwner(o)?`<div class="row-sub">👷 ${(o.currentStage==='gabinete'||o.currentStage==='lista')?'Gabinete a cargo de':(o.currentStage==='porEntregar'||o.currentStage==='entregada')?'Entrega al cliente a cargo de':'La hará'}: ${esc(orderOwner(o))}</div>`:''}
         ${o.scheduledDate?`<div class="row-sub">📅 Trabajo programado: ${fmtDate(o.scheduledDate)}${schedTime(o)}${o.scheduledDate===TODAY?' (hoy)':''}</div>`:''}
         <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
           <span class="pill ${stageInfo(o.currentStage).pill}">${stageLabel(o.currentStage)}</span>
@@ -3191,6 +3357,7 @@
         </div>
         ${o.notes?`<div class="row-sub" style="margin-top:8px">${esc(o.notes)}</div>`:''}
       </div>
+      ${renderDueBox(o)}
       <div class="timeline">
         ${events.map(e=>`
           <div class="tl-item">
@@ -3246,6 +3413,10 @@
       </div>
     `;
     if(next) document.getElementById('advanceOrderBtn').onclick = ()=>openAdvanceForm(o, next);
+    const dsb = document.getElementById('dueSetBtn');
+    if(dsb) dsb.onclick = ()=>openDueForm(o, 'set');
+    const dxb = document.getElementById('dueMoreBtn');
+    if(dxb) dxb.onclick = ()=>openDueForm(o, 'more');
     document.querySelectorAll('[data-gabflag]').forEach(btn=>{
       btn.onclick = async ()=>{
         const who = requirePersonName(); if(!who) return;
@@ -3513,6 +3684,137 @@
         </div>
       </div>`;
   }
+  /* ---- Plazo de entrega: caja en el detalle de la orden ---- */
+  function renderDueBox(o){
+    const st = dueStatus(o);
+    if(!st) return '';
+    const border = {late:'var(--danger)', today:'var(--danger)', missing:'var(--danger)', soon:'var(--warn)', ok:'var(--border)', met:'var(--good)', metLate:'var(--warn)'}[st.kind];
+    let title = '', sub = '', btn = '';
+    if(st.kind==='missing'){
+      title = st.concrete ? '⚠️ Orden de concreto sin fecha de entrega' : '⚠️ Esta orden no tiene plazo de entrega';
+      sub = st.concrete ? 'Agrega la fecha en que se entregará al cliente (según sus pruebas de 7, 14 y 28 días).'
+                        : `Lleva ${st.since} días desde el trabajo de campo. Pon en cuántos días se entrega.`;
+      btn = `<button class="btn btn-accent btn-sm" id="dueSetBtn" style="margin-top:8px">${st.concrete?'📅 Agregar fecha de entrega':'⏱ Poner plazo de entrega'}</button>`;
+    } else if(st.kind==='met' || st.kind==='metLate'){
+      title = st.kind==='met' ? '✅ Se cumplió el plazo' : '⚠️ Se terminó fuera de plazo';
+      sub = `Plazo: ${fmtDue(st.dueAt,o)} · quedó lista: ${fmtDateTime(st.reachedAt)}`;
+    } else {
+      title = st.kind==='late' ? '🔴 Plazo vencido' : st.kind==='today' ? '⏰ Vence en '+st.hours+' horas' : '⏱ Plazo de entrega';
+      sub = `Entregar a más tardar: <strong>${fmtDue(st.dueAt,o)}</strong>`
+          + (st.implicit ? ` (${dueBaseText(o)} desde el trabajo de campo)` : '')
+          + (o.dueExtraDays ? ` · incluye ${o.dueExtraDays} día${o.dueExtraDays===1?'':'s'} extra` : '');
+      btn = `<button class="btn btn-ghost btn-sm" id="dueMoreBtn" style="margin-top:8px">${isConcreteOrder(o)?'📅 Cambiar fecha de entrega':'➕ ¿Necesitas más días?'}</button>`;
+    }
+    return `<div style="margin:12px 0 14px;padding:12px;border:1.5px solid ${border};border-radius:10px;">
+      <div style="font-weight:700;">${title}</div>
+      <div class="row-sub" style="margin-top:4px">${sub}</div>
+      ${btn}
+    </div>`;
+  }
+  /* Pregunta "¿Necesitas más días?" con vista previa de la fecha. */
+  function dueQuestionHtml(o, help){
+    return `<div class="field" style="border:1.5px solid var(--accent);border-radius:10px;padding:12px;">
+      <label>⏱ Plazo de entrega: ${dueBaseText(o)}</label>
+      <div class="row-sub" id="duePreview" style="margin-bottom:8px">${esc(help||'')}</div>
+      <label for="f_needMore">¿Necesitas más días?</label>
+      <select id="f_needMore"><option value="no">No</option><option value="si">Sí</option></select>
+      <div id="f_moreWrap" style="margin-top:10px;display:none;flex-direction:column;gap:8px">
+        <label for="f_moreDays">¿Cuántos días más?</label>
+        <input id="f_moreDays" type="number" min="1" max="90" step="1" inputmode="numeric" placeholder="Ej. 3">
+        <label for="f_moreWhy">¿Por qué? (opcional)</label>
+        <input id="f_moreWhy" type="text" placeholder="Ej. pruebas de 7 días, falta equipo…">
+      </div>
+    </div>`;
+  }
+  function bindDueQuestion(o, getBaseIso, baseIsDue){
+    const sel = document.getElementById('f_needMore');
+    const wrap = document.getElementById('f_moreWrap');
+    const days = document.getElementById('f_moreDays');
+    const prev = document.getElementById('duePreview');
+    const help = prev.textContent;
+    const upd = ()=>{
+      wrap.style.display = sel.value==='si' ? 'flex' : 'none';
+      const extra = sel.value==='si' ? (Number(days.value)||0) : 0;
+      const base = getBaseIso();
+      const due = baseIsDue ? new Date(new Date(base).getTime()+extra*86400000).toISOString() : dueFrom(base, o, extra);
+      prev.innerHTML = esc(help) + '<br>Entregar a más tardar: <strong>' + fmtDue(due, o) + '</strong>';
+    };
+    sel.addEventListener('change', upd); days.addEventListener('input', upd);
+    const at = document.getElementById('f_at'); if(at) at.addEventListener('input', upd);
+    upd();
+  }
+  /* null = falta un dato (no guardar). */
+  function readDueExtra(){
+    const sel = document.getElementById('f_needMore');
+    if(!sel || sel.value!=='si') return {days:0, why:''};
+    const n = Math.round(Number(document.getElementById('f_moreDays').value));
+    if(!n || n<1){ alert('Escribe cuántos días más necesitas.'); document.getElementById('f_moreDays').focus(); return null; }
+    return {days:n, why:document.getElementById('f_moreWhy').value.trim()};
+  }
+  /* mode 'set' = orden vieja sin plazo; 'more' = pedir más días. */
+  function openDueForm(o, mode){
+    closeOrderModal();
+    modalTitle.textContent = isConcreteOrder(o) ? (mode==='set' ? 'Agregar fecha de entrega' : 'Cambiar fecha de entrega')
+                           : mode==='set' ? 'Poner plazo de entrega' : '¿Necesitas más días?';
+    const st = dueStatus(o);
+    const defDays = isUrgentOrder(o) ? 1 : DUE_DAYS_NORMAL;
+    modalForm.innerHTML = `
+      <div class="row-sub" style="margin-bottom:10px">Orden <strong>${esc(o.folio||'')}</strong> · ${esc(o.client||'')}</div>
+      <div class="field"><label for="f_person">¿Quién lo registra?</label>
+        <select id="f_person" required>
+          <option value="">Selecciona…</option>
+          ${TEAM_ROSTER.map(p=>`<option value="${esc(p.name)}" ${sameName(p.name, currentPersonName())?'selected':''}>${esc(p.name)} — ${esc(p.role)}</option>`).join('')}
+        </select></div>
+      ${isConcreteOrder(o) ? `
+        ${mode==='more' ? `<div class="row-sub" style="margin-bottom:10px">Fecha actual: <strong>${st && st.dueAt ? fmtDue(st.dueAt,o) : '—'}</strong></div>` : ''}
+        <div class="field"><label for="f_dueDate">📅 ${mode==='set'?'Fecha de entrega al cliente':'Nueva fecha de entrega'}</label>
+          <input id="f_dueDate" type="date" required min="${TODAY}"></div>
+      ` : mode==='set' ? `
+        <div class="field"><label for="f_dueDays">¿En cuántos días a partir de hoy se entrega?</label>
+          <input id="f_dueDays" type="number" min="1" max="90" step="1" inputmode="numeric" value="${defDays}" required></div>
+      ` : `
+        <div class="row-sub" style="margin-bottom:10px">Plazo actual: <strong>${st && st.dueAt ? fmtDue(st.dueAt,o) : '—'}</strong></div>
+        <div class="field"><label for="f_dueDays">¿Cuántos días más?</label>
+          <input id="f_dueDays" type="number" min="1" max="90" step="1" inputmode="numeric" placeholder="Ej. 3" required></div>
+      `}
+      <div class="field"><label for="f_dueWhy">¿Por qué? ${mode==='more'?'':'(opcional)'}</label>
+        <input id="f_dueWhy" type="text" ${mode==='more'?'required':''} placeholder="Ej. falta equipo, pruebas de 7 días…"></div>
+      <div class="row-sub" id="dueFormPreview" style="margin-bottom:10px"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="cancelBtn">Cancelar</button>
+        <button type="submit" class="btn btn-accent">Guardar plazo</button>
+      </div>`;
+    overlay.hidden = false;
+    document.getElementById('cancelBtn').onclick = closeModal;
+    const concrete = isConcreteOrder(o);
+    const daysEl = document.getElementById(concrete ? 'f_dueDate' : 'f_dueDays');
+    const base = (mode==='more' && st && st.dueAt) ? st.dueAt : new Date().toISOString();
+    const calc = concrete
+      ? ()=> dateEndIso(daysEl.value)
+      : ()=>{ const n = Math.round(Number(daysEl.value))||0; return new Date(new Date(base).getTime()+n*86400000).toISOString(); };
+    const upd = ()=>{ if(concrete) return; document.getElementById('dueFormPreview').innerHTML = (Number(daysEl.value)>0) ? 'Nuevo plazo: <strong>'+fmtDue(calc(), o)+'</strong>' : ''; };
+    daysEl.addEventListener('input', upd); upd();
+    modalForm.onsubmit = async (e)=>{
+      e.preventDefault();
+      const person = document.getElementById('f_person').value;
+      const n = concrete
+        ? (daysEl.value ? Math.round((new Date(dateEndIso(daysEl.value)) - new Date(base))/86400000) : 0)
+        : Math.round(Number(daysEl.value));
+      if(!person) return;
+      if(concrete ? !daysEl.value : (!n || n<1)) return;
+      if(!viewerName){ viewerName = person; writeJSON(VIEWER_KEY, viewerName); }
+      const why = document.getElementById('f_dueWhy').value.trim();
+      const dueAt = calc();
+      const note = (concrete ? (mode==='set' ? 'Se agregó fecha de entrega (concreto): ' : 'Se cambió la fecha de entrega (concreto) a: ')
+                   : mode==='set' ? 'Se puso plazo de entrega: ' : 'Pidió '+n+' día'+(n===1?'':'s')+' más · nuevo plazo: ') + fmtDue(dueAt,o) + (why?' · '+why:'');
+      const events = [...(o.events||[]), {stage:o.currentStage, person, at:new Date().toISOString(), note}];
+      const patch = {dueAt, dueSetBy:person, events};
+      if(mode==='more' && !concrete) patch.dueExtraDays = (Number(o.dueExtraDays)||0) + n;
+      await patchDoc('orders', o.id, patch);
+      closeModal();
+    };
+    setTimeout(()=>daysEl.focus(),10);
+  }
   function openAdvanceForm(o, stage){
     closeOrderModal();
     modalTitle.textContent = 'Registrar: ' + stage.label;
@@ -3530,12 +3832,20 @@
         <input id="f_at" type="datetime-local" value="${nowLocal}"></div>
       <div class="field"><label for="f_note">Nota (opcional)</label>
         <textarea id="f_note" placeholder="Observaciones sobre este paso"></textarea></div>
+      ${stage.key==='campo' ? (isConcreteOrder(o)
+        ? `<div class="field" style="border:1.5px solid var(--accent);border-radius:10px;padding:12px;">
+             <label for="f_dueDate">📅 Fecha de entrega al cliente (concreto)</label>
+             <div class="row-sub" style="margin-bottom:6px">Es orden de concreto: escribe cuándo se entregará, según sus pruebas de 7, 14 y 28 días.</div>
+             <input id="f_dueDate" type="date" required min="${TODAY}">
+           </div>`
+        : dueQuestionHtml(o, 'Se cuenta desde la fecha y hora de arriba (día de la visita).')) : ''}
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" id="cancelBtn">Cancelar</button>
         <button type="submit" class="btn btn-accent">Guardar</button>
       </div>`;
     overlay.hidden = false;
     document.getElementById('cancelBtn').onclick = closeModal;
+    if(stage.key==='campo' && !isConcreteOrder(o)) bindDueQuestion(o, ()=>{ const v = document.getElementById('f_at').value; return v ? new Date(v).toISOString() : new Date().toISOString(); }, 0);
     modalForm.onsubmit = async (e)=>{
       e.preventDefault();
       const person = document.getElementById('f_person').value;
@@ -3547,13 +3857,27 @@
       const at = atLocal ? new Date(atLocal).toISOString() : new Date().toISOString();
       const events = [...(o.events||[]), {stage:stage.key, person, at, note}];
       let finalStage = stage.key;
+      const duePatch = {};
+      if(stage.key==='campo' && isConcreteOrder(o)){
+        const ymd = document.getElementById('f_dueDate').value;
+        if(!ymd){ alert('Agrega la fecha de entrega.'); return; }
+        duePatch.dueAt = dateEndIso(ymd);
+        duePatch.dueSetBy = person;
+        events[events.length-1].note = (note?note+' · ':'') + 'Fecha de entrega (concreto): '+fmtDate(ymd);
+      } else if(stage.key==='campo'){
+        const extra = readDueExtra(); if(extra===null) return;
+        duePatch.dueAt = dueFrom(at, o, extra.days);
+        duePatch.dueExtraDays = extra.days;
+        duePatch.dueSetBy = person;
+        events[events.length-1].note = (note?note+' · ':'') + 'Plazo de entrega: '+fmtDue(duePatch.dueAt,o)+(extra.days?' (+'+extra.days+' día'+(extra.days===1?'':'s')+(extra.why?': '+extra.why:'')+')':'');
+      }
       /* Cuando laboratorio confirma que terminó, la orden pasa directo a
          Gabinete sin que nadie tenga que darle otro clic. */
       if(stage.key==='lista'){
         events.push({stage:'gabinete', person, at, note:'Pasó automáticamente a gabinete al terminar laboratorio.'});
         finalStage = 'gabinete';
       }
-      const patch = {events, currentStage: finalStage};
+      const patch = {events, currentStage: finalStage, ...duePatch};
       if(finalStage==='entregada'){
         /* lo que se entrega ahora queda marcado como ya entregado */
         patch.samples = (o.samples||[]).map(sm=>{
@@ -3740,7 +4064,13 @@
           <input id="newPwInput" type="password" placeholder="Nueva contraseña" required style="flex:1;min-width:180px;border:1px solid var(--border);border-radius:9px;padding:8px 11px;background:var(--bg);color:var(--ink);font:inherit;">
           <button type="submit" class="btn btn-accent btn-sm">Actualizar contraseña</button>
         </form>
-        <div class="row-sub" style="padding:0 18px 16px">Si nunca la has cambiado, la contraseña actual es <strong>${esc(DEFAULT_PASSWORD)}</strong>.</div>
+        <div class="row-sub" style="padding:0 18px 16px">Si nunca la has cambiado, la contraseña actual es <strong>${esc(DEFAULT_PASSWORD)}</strong>. Al cambiarla se cierra la sesión del panel en todos los demás dispositivos.</div>
+      </div>
+      ${renderDevicesPanel()}
+      <div class="panel">
+        <div class="panel-head"><h3>¿Se perdió un celular?</h3></div>
+        <div class="row-sub" style="padding:0 18px 10px">Cierra la sesión del panel interno en todos los dispositivos menos en este. El celular perdido la pierde en cuanto tenga internet; sin internet, de todos modos se cierra sola tras 4 horas sin usarse y pide su PIN para abrir. Si alguien más pudo ver la contraseña, mejor cámbiala.</div>
+        <div style="padding:0 18px 16px"><button id="revokeAllBtn" class="btn btn-danger-text btn-sm">Cerrar sesión en todos los demás dispositivos</button></div>
       </div>
     `;
   }
@@ -3760,13 +4090,21 @@
       await addRegisteredName(val);
       renderAll();
     });
+    bindDevicesActions();
+    const revokeBtn = document.getElementById('revokeAllBtn');
+    if(revokeBtn) revokeBtn.addEventListener('click', async ()=>{
+      if(!confirm('¿Cerrar la sesión del panel interno en todos los demás dispositivos?')) return;
+      await revokeAllSessions();
+      alert('Listo. Los demás dispositivos tendrán que volver a poner la contraseña.');
+      renderAll();
+    });
     const pwForm = document.getElementById('changePwForm');
     if(pwForm) pwForm.addEventListener('submit', async (e)=>{
       e.preventDefault();
       const val = document.getElementById('newPwInput').value;
       if(!val) return;
       await changePassword(val);
-      alert('Contraseña actualizada.');
+      alert('Contraseña actualizada. Se cerró la sesión del panel en todos los demás dispositivos.');
       renderAll();
     });
   }
@@ -3981,12 +4319,267 @@
     else if(!document.getElementById('viewerOverlay').hidden) closeViewerPrompt();
   });
 
+  /* ============ SEGURIDAD: SESIÓN QUE CADUCA ============ */
+  function sessionNotice(msg){
+    const el = document.createElement('div');
+    el.className = 'toast';
+    el.innerHTML = `🔒 <span>${esc(msg)}</span>`;
+    document.body.appendChild(el);
+    setTimeout(()=>{
+      el.style.opacity = '0'; el.style.transform = 'translateY(6px)';
+      setTimeout(()=>el.remove(),320);
+    }, 7000);
+  }
+  function sessionEndedText(reason){
+    return reason==='revoked'
+      ? 'Se cerró la sesión del panel interno en este dispositivo (se cerró a distancia).'
+      : 'La sesión del panel interno se cerró por llevar 4 horas sin usarse. Vuelve a entrar con la contraseña.';
+  }
+  /* Revisa si la sesión ya caducó; si sí, la cierra. Regresa true si la cerró. */
+  function checkSessionValidity(){
+    const reason = sessionStaleReason(session);
+    if(!reason) return false;
+    logout();
+    sessionNotice(sessionEndedText(reason));
+    return true;
+  }
+  let lastTouchWrite = 0;
+  function touchSession(){
+    if(!session) return;
+    if(checkSessionValidity()) return;
+    const now = Date.now();
+    if(now - lastTouchWrite < 60000) return; // guarda como máximo 1 vez por minuto
+    lastTouchWrite = now;
+    session = {...session, lastActive:new Date(now).toISOString()};
+    writeJSON(SESSION_KEY, session);
+  }
+  ['pointerdown','keydown','touchstart'].forEach(ev=>
+    document.addEventListener(ev, touchSession, {capture:true, passive:true}));
+  setInterval(checkSessionValidity, 60000);
+
+  /* ============ SEGURIDAD: PIN DEL DISPOSITIVO ============
+     El PIN se guarda solo en este dispositivo (cifrado con SHA-256, no se
+     sube a la nube). Funciona sin internet. */
+  function readPin(){ return readJSON(PIN_KEY, null); }
+  async function pinHash(pin, salt){ return sha256(salt + ':' + pin); }
+  function pinTries(){ return Number(readJSON(PIN_TRIES_KEY, 0)) || 0; }
+  let lockOpen = false;
+  let hiddenAt = null;
+  function showLock(){
+    const ov = document.getElementById('lockOverlay');
+    lockOpen = true;
+    ov.hidden = false;
+    renderLock();
+  }
+  function hideLock(){
+    lockOpen = false;
+    document.getElementById('lockOverlay').hidden = true;
+  }
+  function renderLock(msg){
+    const body = document.getElementById('lockBody');
+    const hasPin = !!readPin();
+    const inputCss = 'font-size:28px;letter-spacing:12px;text-align:center;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--bg);color:var(--ink);width:100%;box-sizing:border-box;';
+    const pinInput = (id, ph)=>`<input id="${id}" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" placeholder="${ph}" style="${inputCss}">`;
+    if(!hasPin){
+      body.innerHTML = `
+        <div style="font-size:40px">🔐</div>
+        <h2 style="margin:6px 0 4px">Crea un PIN para este dispositivo</h2>
+        <p class="row-sub" style="margin:0 0 16px">4 números. Se pedirá cada vez que abras la página aquí, por si se te pierde el celular. Solo se guarda en este dispositivo.</p>
+        <form id="pinForm" style="display:flex;flex-direction:column;gap:10px">
+          ${pinInput('pin1','••••')}
+          <div class="row-sub" style="text-align:left;margin-top:2px">Repítelo:</div>
+          ${pinInput('pin2','••••')}
+          <div id="pinMsg" style="color:#c0392b;font-size:13px;min-height:18px">${msg?esc(msg):''}</div>
+          <button type="submit" class="btn btn-accent" style="justify-content:center">Guardar PIN</button>
+        </form>`;
+      document.getElementById('pin1').focus();
+      document.getElementById('pinForm').onsubmit = async (e)=>{
+        e.preventDefault();
+        const a = document.getElementById('pin1').value, b = document.getElementById('pin2').value;
+        if(!/^\d{4}$/.test(a)) return renderLock('El PIN debe tener 4 números.');
+        if(a!==b) return renderLock('Los dos PIN no coinciden.');
+        const salt = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()));
+        writeJSON(PIN_KEY, {salt, hash: await pinHash(a, salt), createdAt:new Date().toISOString(), ackReset: readJSON(RESET_SEEN_KEY, null)});
+        writeJSON(PIN_TRIES_KEY, 0);
+        hideLock();
+        reportDevice();
+      };
+      return;
+    }
+    const left = PIN_MAX_TRIES - pinTries();
+    body.innerHTML = `
+      <div style="font-size:40px">🔒</div>
+      <h2 style="margin:6px 0 4px">Cuartel General</h2>
+      <p class="row-sub" style="margin:0 0 16px">Escribe tu PIN para continuar.</p>
+      <form id="pinForm" style="display:flex;flex-direction:column;gap:10px">
+        ${pinInput('pin1','••••')}
+        <div id="pinMsg" style="color:#c0392b;font-size:13px;min-height:18px">${msg?esc(msg):''}</div>
+        <button type="submit" class="btn btn-accent" style="justify-content:center">Entrar</button>
+        <button type="button" id="pinForgot" class="link-btn" style="margin-top:4px">Olvidé mi PIN</button>
+      </form>`;
+    const inp = document.getElementById('pin1');
+    inp.focus();
+    inp.addEventListener('input', ()=>{ if(inp.value.length===4) document.getElementById('pinForm').requestSubmit(); });
+    document.getElementById('pinForm').onsubmit = async (e)=>{
+      e.preventDefault();
+      const stored = readPin();
+      if(stored && await pinHash(inp.value, stored.salt) === stored.hash){
+        writeJSON(PIN_TRIES_KEY, 0);
+        hideLock();
+        checkSessionValidity();
+        reportDevice();
+        return;
+      }
+      const tries = pinTries() + 1;
+      writeJSON(PIN_TRIES_KEY, tries);
+      if(tries >= PIN_MAX_TRIES){ resetPin('Demasiados intentos. Por seguridad se cerró la sesión del panel interno en este dispositivo. Crea un PIN nuevo.'); return; }
+      renderLock(`PIN incorrecto. Te quedan ${PIN_MAX_TRIES - tries} intentos.`);
+    };
+    document.getElementById('pinForgot').onclick = ()=>{
+      if(!confirm('Para crear un PIN nuevo se cerrará la sesión del panel interno en este dispositivo (tendrás que volver a poner la contraseña). ¿Continuar?')) return;
+      resetPin();
+    };
+  }
+  /* Olvidé mi PIN / demasiados intentos: cierra la sesión del panel en este
+     dispositivo y pide crear un PIN nuevo. Así quien encuentre un celular
+     ajeno solo ve lo mismo que cualquiera que abre el link (Órdenes), nunca
+     el panel interno. */
+  function resetPin(msg){
+    try{ localStorage.removeItem(PIN_KEY); }catch(e){}
+    writeJSON(PIN_TRIES_KEY, 0);
+    if(session) logout();
+    lockOpen = true;
+    document.getElementById('lockOverlay').hidden = false;
+    renderLock(msg);
+    reportDevice();
+  }
+
+  /* ============ SEGURIDAD: LISTA DE DISPOSITIVOS ============
+     Cada dispositivo se anota en Firebase (colección "devices") con: quién
+     lo usa, qué aparato es y cuándo se abrió por última vez. NUNCA se sube
+     el PIN. Desde Accesos se le puede pedir a un dispositivo un PIN nuevo:
+     se guarda un código "resetToken" en su registro y, en cuanto ese
+     aparato tiene internet, cierra la sesión del panel y pide crear otro PIN. */
+  let deviceId = readJSON(DEVICE_KEY, null);
+  if(!deviceId){
+    deviceId = 'd-' + (crypto.randomUUID ? crypto.randomUUID() : (Date.now()+'-'+Math.random().toString(36).slice(2)));
+    writeJSON(DEVICE_KEY, deviceId);
+  }
+  let devicesList = readJSON(DEVICES_CACHE_KEY, []);
+  function deviceLabel(){
+    const ua = navigator.userAgent || '';
+    let os = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android'
+           : /Windows/.test(ua) ? 'Windows' : /Macintosh|Mac OS X/.test(ua) ? 'Mac' : /Linux/.test(ua) ? 'Linux' : 'Dispositivo';
+    const m = ua.match(/Android [\d.]+; ([^;)]+?)(?: Build|\))/);
+    if(m && m[1] && !/^K$/.test(m[1].trim())) os += ' (' + m[1].trim() + ')';
+    const br = /EdgA?\//.test(ua) ? 'Edge' : /SamsungBrowser/.test(ua) ? 'Samsung Internet' : /CriOS|Chrome\//.test(ua) ? 'Chrome'
+           : /FxiOS|Firefox\//.test(ua) ? 'Firefox' : /Safari\//.test(ua) ? 'Safari' : 'Navegador';
+    return os + ' · ' + br;
+  }
+  function pinPendingFor(d){
+    return !d.pinSet || (d.resetToken && d.resetToken !== d.ackReset);
+  }
+  function reportDevice(){
+    if(!db) return;
+    const pin = readPin();
+    const data = {
+      id: deviceId,
+      label: deviceLabel(),
+      viewerName: viewerName || '',
+      sessionName: (session && session.name) || '',
+      pinSet: !!pin,
+      ackReset: (pin && pin.ackReset) || null,
+      lastOpen: new Date().toISOString()
+    };
+    db.collection('devices').doc(deviceId).set(data, {merge:true}).catch(e=>console.error('device', e));
+  }
+  function subscribeDevices(){
+    if(!db) return;
+    const unsub = db.collection('devices').onSnapshot(
+      snap=>{
+        devicesList = snap.docs.map(d=>({...d.data(), id:d.id}));
+        writeJSON(DEVICES_CACHE_KEY, devicesList);
+        const mine = devicesList.find(d=>d.id===deviceId);
+        if(mine && mine.resetToken){
+          writeJSON(RESET_SEEN_KEY, mine.resetToken);
+          const pin = readPin();
+          if(pin && pin.ackReset !== mine.resetToken){
+            resetPin('Un administrador pidió un PIN nuevo para este dispositivo. Por seguridad se cerró la sesión del panel interno aquí. Crea un PIN nuevo.');
+            return;
+          }
+        }
+        if(currentTab==='access' && !lockOpen) renderAll();
+      },
+      err=>console.error('devices snapshot', err)
+    );
+    unsubs.push(unsub);
+  }
+  async function requestNewPin(id){
+    if(!db){ alert('Necesitas internet para pedir un PIN nuevo.'); return; }
+    const token = 'r-' + Date.now() + '-' + Math.random().toString(36).slice(2,8);
+    await db.collection('devices').doc(id).set({resetToken:token, resetRequestedAt:new Date().toISOString(), resetBy:(session&&session.name)||''}, {merge:true});
+  }
+  async function removeDevice(id){
+    if(!db){ alert('Necesitas internet para quitar un dispositivo.'); return; }
+    await db.collection('devices').doc(id).delete();
+  }
+  function renderDevicesPanel(){
+    const rows = [...devicesList].sort((a,b)=>(b.lastOpen||'').localeCompare(a.lastOpen||''));
+    const body = rows.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>Persona</th><th>Dispositivo</th><th>Último uso</th><th>PIN</th><th></th></tr></thead>
+        <tbody>${rows.map(d=>{
+          const who = d.viewerName || d.sessionName || '—';
+          const panel = d.sessionName ? `<div class="row-sub">Panel interno abierto: ${esc(d.sessionName)}</div>` : '';
+          const me = d.id===deviceId ? ' <span class="row-sub">(este)</span>' : '';
+          const status = pinPendingFor(d)
+            ? (d.resetToken && d.resetToken !== d.ackReset ? '⏳ Esperando PIN nuevo' : '⚠️ Sin PIN')
+            : '✅ Activo';
+          return `<tr>
+            <td class="row-title">${esc(who)}${panel}</td>
+            <td>${esc(d.label||'—')}${me}</td>
+            <td>${d.lastOpen ? fmtDateTime(d.lastOpen) : '—'}</td>
+            <td>${status}</td>
+            <td style="white-space:nowrap">
+              <button class="btn btn-sm btn-danger-text" data-dev-reset="${esc(d.id)}">Pedir PIN nuevo</button>
+              <button class="btn btn-sm btn-danger-text" data-dev-remove="${esc(d.id)}" title="Quitar de la lista">✕</button>
+            </td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table></div>`
+      : `<div class="empty-state" style="padding:22px"><p>Aún no hay dispositivos registrados. Aparecen aquí en cuanto alguien abre la página con internet.</p></div>`;
+    return `<div class="panel">
+      <div class="panel-head"><h3>Dispositivos</h3></div>
+      <div class="row-sub" style="padding:0 18px 10px">Cada celular o computadora donde se ha abierto la página. "Pedir PIN nuevo" cierra la sesión del panel interno en ese aparato y le obliga a crear otro PIN en cuanto tenga internet. Los PIN no se guardan en ningún lado donde se puedan ver.</div>
+      ${body}
+    </div>`;
+  }
+  function bindDevicesActions(){
+    document.querySelectorAll('[data-dev-reset]').forEach(btn=>btn.addEventListener('click', async ()=>{
+      const d = devicesList.find(x=>x.id===btn.dataset.devReset);
+      const name = d ? ((d.viewerName||d.sessionName||'sin nombre') + ' — ' + (d.label||'')) : 'este dispositivo';
+      if(!confirm('¿Pedir PIN nuevo a ' + name + '?\nSe cerrará la sesión del panel interno en ese aparato.')) return;
+      await requestNewPin(btn.dataset.devReset);
+    }));
+    document.querySelectorAll('[data-dev-remove]').forEach(btn=>btn.addEventListener('click', async ()=>{
+      if(!confirm('¿Quitar este dispositivo de la lista? Si se vuelve a abrir la página en él, aparecerá otra vez.')) return;
+      await removeDevice(btn.dataset.devRemove);
+    }));
+  }
+  document.addEventListener('visibilitychange', ()=>{
+    if(document.hidden){ hiddenAt = Date.now(); return; }
+    checkSessionValidity();
+    if(!lockOpen && hiddenAt && Date.now() - hiddenAt > LOCK_AFTER_HIDDEN_MS) showLock();
+    hiddenAt = null;
+  });
+
   /* ============ BOOT ============ */
   renderAll(); // pinta de inmediato con la copia local (funciona sin internet)
   initStore(); // luego intenta conectar a la nube y sincronizar
   /* Siempre, al abrir la página, lo primero es preguntar quién eres (con el
      nombre recordado ya seleccionado, para confirmar con un clic). */
   openViewerPrompt(true);
+  showLock(); // el PIN va encima de todo, incluso de "¿Quién eres?"
+  if(bootSessionEnded) sessionNotice(sessionEndedText(bootSessionEnded));
 })();
 </script>
 </body>
