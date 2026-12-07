@@ -749,14 +749,22 @@
      planeada, la orden sigue en Laboratorio aunque ya se haya entregado
      (o esté en Gabinete / lista para entregar) lo de las primeras pruebas. */
   const TEST_KEYS = [['t7',7,7,'7 días'],['t14',14,14,'14 días'],['t28',28,28,'28 días']];
-  function plannedTests(s){
+  /* Solo las órdenes de "Concreto - compresión" (y sus probetas adicionales)
+     llevan pruebas a 7, 14 y 28 días; el resto de las órdenes de concreto
+     (flexión, núcleos, etc.) y las demás no las tienen. */
+  const AGE_TEST_SERVICE_REGEX = /concreto\s*-\s*compresi[oó]n|probeta adicional/i;
+  function hasAgeTests(o){
+    return !!o && (orderServices(o).some(x=>AGE_TEST_SERVICE_REGEX.test(x)) || AGE_TEST_SERVICE_REGEX.test(o.serviceType||''));
+  }
+  function plannedTests(s, o){
+    if(o && !hasAgeTests(o)) return [];
     const t = Array.isArray(s.tests) ? s.tests : ['t7','t14','t28'];
     return TEST_KEYS.filter(k=>t.includes(k[0]));
   }
   function labPendingTests(o){
     const labels = [];
     (o.samples||[]).forEach(s=>{
-      plannedTests(s).forEach(k=>{ if(!s[k[0]] && !labels.includes(k[3])) labels.push(k[3]); });
+      plannedTests(s,o).forEach(k=>{ if(!s[k[0]] && !labels.includes(k[3])) labels.push(k[3]); });
     });
     return labels;
   }
@@ -765,7 +773,7 @@
   function toDeliverTests(o){
     const labels = [];
     (o.samples||[]).forEach(s=>{
-      plannedTests(s).forEach(k=>{ if(s[k[0]] && !s[k[0]+'Del'] && !labels.includes(k[3])) labels.push(k[3]); });
+      plannedTests(s,o).forEach(k=>{ if(s[k[0]] && !s[k[0]+'Del'] && !labels.includes(k[3])) labels.push(k[3]); });
     });
     return labels;
   }
@@ -781,7 +789,7 @@
   function concreteTestStatus(o){
     const out = [];
     TEST_KEYS.forEach(([key,from,to,label])=>{
-      const ss = (o.samples||[]).filter(s=> plannedTests(s).some(k=>k[0]===key));
+      const ss = (o.samples||[]).filter(s=> plannedTests(s,o).some(k=>k[0]===key));
       if(!ss.length) return;
       let st = {key, label, state:'lista', notes:[], due:null, n:ss.length, okN:0};
       const per = ss.map(s=>{
@@ -803,9 +811,9 @@
     });
     return out;
   }
-  function concreteHasFaltan(o){ return isConcreteOrder(o) && concreteTestStatus(o).some(t=>t.state==='faltan'); }
+  function concreteHasFaltan(o){ return hasAgeTests(o) && concreteTestStatus(o).some(t=>t.state==='faltan'); }
   function concreteStatusHtml(o){
-    if(!isConcreteOrder(o)) return '';
+    if(!hasAgeTests(o)) return '';
     const tests = concreteTestStatus(o);
     if(!tests.length) return `<span style="color:var(--warn);font-weight:600;">🧱 Concreto: aún no tiene muestras registradas</span>`;
     const multi = tests.some(t=>t.n>1);
@@ -834,7 +842,7 @@
   function nextLabTestText(o){
     const items = [];
     (o.samples||[]).forEach(s=>{
-      plannedTests(s).forEach(([key,from,to,label])=>{
+      plannedTests(s,o).forEach(([key,from,to,label])=>{
         if(s[key]) return;
         const due = s.collected && s.collectedAt ? isoPlusDays(s.collectedAt, from) : null;
         items.push({label, due});
@@ -849,7 +857,7 @@
   function labPendingKeys(o){
     const out = [];
     (o.samples||[]).forEach(s=>{
-      plannedTests(s).forEach(k=>{ if(!s[k[0]] && !out.some(x=>x[0]===k[0])) out.push(k); });
+      plannedTests(s,o).forEach(k=>{ if(!s[k[0]] && !out.some(x=>x[0]===k[0])) out.push(k); });
     });
     return out.sort((a,b)=>a[1]-b[1]);
   }
@@ -878,7 +886,7 @@
       if(!key) return;
       const label = (TEST_KEYS.find(k=>k[0]===key)||[])[3];
       const now = new Date().toISOString();
-      const samples = (o.samples||[]).map(sm=> (plannedTests(sm).some(k=>k[0]===key) && !sm[key])
+      const samples = (o.samples||[]).map(sm=> (plannedTests(sm,o).some(k=>k[0]===key) && !sm[key])
         ? {...sm, [key]:true, [key+'At']:now, [key+'By']:who0} : sm);
       const note = document.getElementById('f_ftnote').value;
       const events = [...(o.events||[]), {stage:o.currentStage, person:who0, at:now, note:'Prueba de '+label+' terminada — lista para entregar'+(note?' · '+note:'')}];
@@ -2677,7 +2685,7 @@
       (o.samples||[]).forEach((s,i)=>{
         if(!s.collected || !s.collectedAt) return;
         /* [clave, día en que ya se puede hacer, día límite, etiqueta] */
-        plannedTests(s).forEach(([key,from,to,label])=>{
+        plannedTests(s,o).forEach(([key,from,to,label])=>{
           if(s[key]) return; // ya hecha
           const due = isoPlusDays(s.collectedAt, from);
           const dueBy = isoPlusDays(s.collectedAt, to);
@@ -2839,7 +2847,7 @@
       const byTest = {};
       (o.samples||[]).forEach((s,i)=>{
         if(!s.collected || !s.collectedAt) return;
-        plannedTests(s).forEach(([key,from,to,label])=>{
+        plannedTests(s,o).forEach(([key,from,to,label])=>{
           if(s[key]) return;
           const due = ymdLocal(isoPlusDays(s.collectedAt, from));
           if(due>tomorrow) return;
@@ -3085,7 +3093,7 @@
       <div class="order-row-main">
         <div class="order-row-client">${esc(o.client)}${o.project?' · '+esc(o.project):''}</div>
         <div class="row-sub">${subBits.join(' · ')}</div>
-        ${(isConcreteOrder(o) && ['lista','gabinete'].includes(o.currentStage)) ? `<div class="row-sub" style="margin-top:3px;">${concreteStatusHtml(o)}</div>` : ''}
+        ${(hasAgeTests(o) && ['lista','gabinete'].includes(o.currentStage)) ? `<div class="row-sub" style="margin-top:3px;">${concreteStatusHtml(o)}</div>` : ''}
       </div>
       <div class="order-row-meta">
         <span class="pill ${statusClass(o.priority)}">${esc(o.priority)||''}</span>
@@ -3573,7 +3581,7 @@
       if(!confirm('¿Confirmas que ya entregaste al cliente: '+del.map(x=>'prueba de '+x).join(', ')+'?')) return;
       const samples = (o.samples||[]).map(sm=>{
         const c = {...sm};
-        plannedTests(sm).forEach(k=>{ if(sm[k[0]]) c[k[0]+'Del'] = true; c[k[0]+'DelAt'] = sm[k[0]] ? new Date().toISOString() : c[k[0]+'DelAt']; });
+        plannedTests(sm,o).forEach(k=>{ if(sm[k[0]]) c[k[0]+'Del'] = true; c[k[0]+'DelAt'] = sm[k[0]] ? new Date().toISOString() : c[k[0]+'DelAt']; });
         return c;
       });
       const patch = {samples};
@@ -3651,7 +3659,7 @@
     return `
       <div class="order-meta" style="border-top:1px solid var(--border);border-bottom:none;padding-top:14px;margin-top:14px;">
         <div class="row-title" style="font-size:13.5px;margin-bottom:8px;">🧪 Muestras (${samples.length})</div>
-        ${isConcreteOrder(o) && samples.length ? `<div style="padding:8px 10px;margin-bottom:8px;border:1px solid var(--border);border-radius:8px;font-size:12.5px;line-height:1.7;">${concreteStatusHtml(o)}</div>` : ''}
+        ${hasAgeTests(o) && samples.length ? `<div style="padding:8px 10px;margin-bottom:8px;border:1px solid var(--border);border-radius:8px;font-size:12.5px;line-height:1.7;">${concreteStatusHtml(o)}</div>` : ''}
         ${samples.length ? samples.map((s,i)=>`
           <div class="attn-row" style="align-items:flex-start;flex-wrap:wrap;gap:10px;">
             <div style="flex:1;min-width:200px;">
@@ -3659,12 +3667,12 @@
               <div class="row-sub">${s.collected
                 ? '✅ Muestra recolectada'+(s.collectedBy?' por '+esc(s.collectedBy):'')+(s.collectedAt?' · '+fmtDateTime(s.collectedAt):'')
                 : '⏳ Muestra por recolectar'}</div>
-              <div style="margin-top:6px;font-size:12.5px;">
+              ${hasAgeTests(o) ? `<div style="margin-top:6px;font-size:12.5px;">
                 <span class="row-sub">Pruebas de esta muestra:</span>
-                ${SAMPLE_TESTS.map(t=>`<label style="margin-left:10px;cursor:pointer;white-space:nowrap;"><input type="checkbox" data-sample-plan="${t.key}" data-sample-id="${s.id}" ${plannedTests(s).some(k=>k[0]===t.key)?'checked':''}> ${t.label}</label>`).join('')}
-              </div>
+                ${SAMPLE_TESTS.map(t=>`<label style="margin-left:10px;cursor:pointer;white-space:nowrap;"><input type="checkbox" data-sample-plan="${t.key}" data-sample-id="${s.id}" ${plannedTests(s,o).some(k=>k[0]===t.key)?'checked':''}> ${t.label}</label>`).join('')}
+              </div>` : ''}
               ${s.collected ? `<div style="margin-top:7px;font-size:12.5px;">
-                ${SAMPLE_TESTS.filter(t=>plannedTests(s).some(k=>k[0]===t.key)).map(t=>renderSampleTest(s,t)).join('')}
+                ${SAMPLE_TESTS.filter(t=>plannedTests(s,o).some(k=>k[0]===t.key)).map(t=>renderSampleTest(s,t)).join('')}
               </div>` : ''}
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -3721,7 +3729,7 @@
         const id = chk.dataset.sampleId, key = chk.dataset.samplePlan;
         const samples = (latest().samples||[]).map(s=>{
           if(s.id!==id) return s;
-          const cur = plannedTests(s).map(k=>k[0]).filter(k=>k!==key);
+          const cur = plannedTests(s,o).map(k=>k[0]).filter(k=>k!==key);
           if(chk.checked) cur.push(key);
           return {...s, tests: TEST_KEYS.map(k=>k[0]).filter(k=>cur.includes(k))};
         });
@@ -4034,7 +4042,7 @@
         /* lo que se entrega ahora queda marcado como ya entregado */
         patch.samples = (o.samples||[]).map(sm=>{
           const c = {...sm};
-          plannedTests(sm).forEach(k=>{ if(sm[k[0]]) c[k[0]+'Del'] = true; });
+          plannedTests(sm,o).forEach(k=>{ if(sm[k[0]]) c[k[0]+'Del'] = true; });
           return c;
         });
         const del = toDeliverTests(o);
