@@ -748,7 +748,7 @@
      lleva su plan de pruebas (s.tests); mientras falte alguna prueba
      planeada, la orden sigue en Laboratorio aunque ya se haya entregado
      (o esté en Gabinete / lista para entregar) lo de las primeras pruebas. */
-  const TEST_KEYS = [['t7',7,7,'7 días'],['t14',14,14,'14 días'],['t28',21,28,'21–28 días']];
+  const TEST_KEYS = [['t7',7,7,'7 días'],['t14',14,14,'14 días'],['t28',28,28,'28 días']];
   function plannedTests(s){
     const t = Array.isArray(s.tests) ? s.tests : ['t7','t14','t28'];
     return TEST_KEYS.filter(k=>t.includes(k[0]));
@@ -772,6 +772,59 @@
   function deliverText(o){
     const t = toDeliverTests(o);
     return t.length ? 'Entrega: '+t.map(x=>'prueba de '+x).join(', ') : '';
+  }
+  /* ---- Concreto en Gabinete: qué prueba está lista y qué falta ----
+     Por cada prueba planeada (7, 14 y 28 días) se junta el estado de todas
+     las muestras: falta recolectar → falta la prueba en laboratorio → ya salió
+     de laboratorio pero Gabinete no ha revisado datos → faltan datos → lista. */
+  function isConcreteOrder(o){ return CONCRETE_SERVICE_REGEX.test(o.serviceType||''); }
+  function concreteTestStatus(o){
+    const out = [];
+    TEST_KEYS.forEach(([key,from,to,label])=>{
+      const ss = (o.samples||[]).filter(s=> plannedTests(s).some(k=>k[0]===key));
+      if(!ss.length) return;
+      let st = {key, label, state:'lista', notes:[], due:null, n:ss.length, okN:0};
+      const per = ss.map(s=>{
+        if(!s.collected) return {state:'recolectar'};
+        if(!s[key]) return {state:'lab', due: s.collectedAt ? isoPlusDays(s.collectedAt, from) : null};
+        if(s[key+'Gab']==='falta') return {state:'faltan', note:s[key+'GabNote']||''};
+        if(s[key+'Del']) return {state:'entregada'};
+        if(s[key+'Gab']==='ok') return {state:'lista'};
+        return {state:'revisar'};
+      });
+      st.okN = per.filter(x=>x.state==='lista'||x.state==='entregada').length;
+      const has = k=> per.some(x=>x.state===k);
+      if(has('faltan')){ st.state='faltan'; st.notes = per.filter(x=>x.state==='faltan'&&x.note).map(x=>x.note).filter((v,i,a)=>a.indexOf(v)===i); }
+      else if(has('revisar')) st.state='revisar';
+      else if(has('lab')){ st.state='lab'; const d = per.filter(x=>x.state==='lab'&&x.due).map(x=>x.due).sort((a,b)=>a-b)[0]; st.due = d||null; }
+      else if(has('recolectar')) st.state='recolectar';
+      else if(per.every(x=>x.state==='entregada')) st.state='entregada';
+      out.push(st);
+    });
+    return out;
+  }
+  function concreteHasFaltan(o){ return isConcreteOrder(o) && concreteTestStatus(o).some(t=>t.state==='faltan'); }
+  function concreteStatusHtml(o){
+    if(!isConcreteOrder(o)) return '';
+    const tests = concreteTestStatus(o);
+    if(!tests.length) return `<span style="color:var(--warn);font-weight:600;">🧱 Concreto: aún no tiene muestras registradas</span>`;
+    const multi = tests.some(t=>t.n>1);
+    const cnt = t=> (multi && t.state!=='lista' && t.state!=='entregada' && t.okN>0) ? ` (${t.okN} de ${t.n} muestras listas)` : '';
+    const chip = t=>{
+      switch(t.state){
+        case 'lista': return `<span style="color:var(--good);font-weight:700;">✅ ${t.label}: lista</span>`;
+        case 'entregada': return `<span style="color:var(--ink-faint);font-weight:600;">📦 ${t.label}: entregada</span>`;
+        case 'faltan': return `<span style="color:var(--danger);font-weight:700;">📝 ${t.label}: faltan datos${t.notes.length?' ('+esc(t.notes.join('; '))+')':''}${cnt(t)}</span>`;
+        case 'revisar': return `<span style="color:var(--accent);font-weight:700;">🔎 ${t.label}: ya salió de laboratorio, falta revisar datos${cnt(t)}</span>`;
+        case 'lab': { const dd = t.due ? t.due.toISOString().slice(0,10) : null;
+          return `<span style="color:var(--warn);font-weight:600;">⏳ ${t.label}: falta la prueba${dd?' · toca '+(dd<=TODAY?'<strong>hoy o ya pasó</strong>':fmtDate(dd)):''}${cnt(t)}</span>`; }
+        case 'recolectar': return `<span style="color:var(--warn);font-weight:600;">🧺 ${t.label}: falta recolectar muestra</span>`;
+      }
+      return '';
+    };
+    const allReady = tests.every(t=>t.state==='lista'||t.state==='entregada');
+    const head = allReady ? `<strong style="color:var(--good);">🧱 Concreto: ✅ todas las pruebas listas</strong>` : `<strong>🧱 Concreto:</strong>`;
+    return head + (allReady ? '' : ' ' + tests.map(chip).join(' · '));
   }
   const POST_LAB_STAGES = ['lista','gabinete','porEntregar','entregada'];
   function labPending(o){
@@ -2593,7 +2646,7 @@
   /* ============ MI AGENDA (para todo el que no entra al Panel interno) ============
      Une, en un solo lugar y ordenado por fecha, las tres cosas que a un
      trabajador de campo/laboratorio le toca hacer: sus órdenes asignadas,
-     las pruebas de muestras (7, 14 y 21–28 días) que se le vencen, y sus citas.
+     las pruebas de muestras (7, 14 y 28 días) que se le vencen, y sus citas.
      Todo filtrado por "¿Quién eres?" — nadie ve lo de los demás aquí. */
   /* Quién está usando la página ahora: lo que eligió en "¿Quién eres?",
      o si no, el nombre con el que entró al panel interno. */
@@ -2774,6 +2827,73 @@
     };
   }
 
+  /* ============ HOY TOCA ROMPER ============
+     Para laboratorio: todas las pruebas de concreto (7, 14 y 28 días) de
+     todas las órdenes que cumplen su edad hoy o ya se pasaron, juntas por obra.
+     Una línea por orden y prueba, con qué muestras son. Abajo, lo de mañana. */
+  function ymdLocal(d){ return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
+  function breakTestsDue(){
+    const tomorrow = ymdLocal(isoPlusDays(TODAY+'T12:00:00', 1));
+    const rows = [];
+    state.orders.forEach(o=>{
+      const byTest = {};
+      (o.samples||[]).forEach((s,i)=>{
+        if(!s.collected || !s.collectedAt) return;
+        plannedTests(s).forEach(([key,from,to,label])=>{
+          if(s[key]) return;
+          const due = ymdLocal(isoPlusDays(s.collectedAt, from));
+          if(due>tomorrow) return;
+          const k = key+'|'+due;
+          (byTest[k] = byTest[k] || {o, key, label, due, nums:[]}).nums.push(i+1);
+        });
+      });
+      Object.values(byTest).forEach(r=>rows.push(r));
+    });
+    const obraKey = o=> ((o.client||'').trim()+' · '+(o.project||'').trim()).toLowerCase();
+    rows.sort((a,b)=> obraKey(a.o).localeCompare(obraKey(b.o)) || a.due.localeCompare(b.due) || (a.o.folio||'').localeCompare(b.o.folio||''));
+    return {
+      today: rows.filter(r=>r.due<=TODAY),
+      tomorrow: rows.filter(r=>r.due===tomorrow),
+      obraKey
+    };
+  }
+  function renderBreakPanel(){
+    const {today, tomorrow, obraKey} = breakTestsDue();
+    if(!today.length && !tomorrow.length) return '';
+    const line = r=>{
+      const late = r.due<TODAY ? Math.round((new Date(TODAY+'T12:00:00')-new Date(r.due+'T12:00:00'))/86400000) : 0;
+      return `<div class="order-row" data-id="${r.o.id}">
+        <span class="order-row-folio">${esc(r.o.folio)||'—'}</span>
+        <div class="order-row-main">
+          <div class="order-row-client">🔨 Prueba de ${esc(r.label)} · muestra${r.nums.length>1?'s':''} ${esc(joinLabels(r.nums.map(String)))}</div>
+          <div class="row-sub">${late>0?`<span style="color:var(--danger);font-weight:700;">⚠ atrasada ${late} día${late===1?'':'s'} (tocaba ${fmtDate(r.due)})</span>`:(r.due===TODAY?'<strong>toca hoy</strong>':'toca mañana')}${orderOwner(r.o)?' · 👷 '+esc(orderOwner(r.o)):''}</div>
+        </div>
+      </div>`;
+    };
+    const grouped = list=>{
+      let html = '', prev = null;
+      list.forEach(r=>{
+        const k = obraKey(r.o);
+        if(k!==prev){
+          const n = list.filter(x=>obraKey(x.o)===k).length;
+          html += `<div class="client-group-head" style="padding:8px 18px 2px;font-size:12px;font-weight:700;color:var(--ink-faint);text-transform:uppercase;letter-spacing:.04em;border-top:1px solid var(--border);">🏗️ ${esc(r.o.client||'Sin cliente')}${r.o.project?' · '+esc(r.o.project):''} · ${n}</div>`;
+          prev = k;
+        }
+        html += line(r);
+      });
+      return html;
+    };
+    return `
+      <div class="panel">
+        <div class="panel-head" style="border-left:4px solid var(--warn);">
+          <h3>🔨 Hoy toca romper</h3>
+          <span class="badge-count">${today.length}</span>
+        </div>
+        <div class="row-sub" style="padding:0 18px 8px">Pruebas de concreto que cumplen 7, 14 o 28 días hoy o que ya se pasaron, de todas las órdenes. Ábrela y palomea la prueba en 🧪 Muestras cuando la rompas.</div>
+        ${today.length ? grouped(today) : `<div class="row-sub" style="padding:4px 18px 12px">✓ Nada pendiente para hoy.</div>`}
+        ${tomorrow.length ? `<div style="padding:10px 18px 4px;font-size:12.5px;font-weight:800;color:var(--ink-faint);text-transform:uppercase;letter-spacing:.04em;border-top:2px solid var(--border);">📅 Mañana · ${tomorrow.length}</div>${grouped(tomorrow)}` : ''}
+      </div>`;
+  }
   function renderOrders(){
     if(!state.orders.length){
       return `<div class="panel"><div class="empty-state">
@@ -2843,7 +2963,7 @@
         </div>`).join('')}
       </div>` : '';
     const searchBox = `<div class="order-filter-bar"><input id="orderSearch" type="search" value="${esc(ordersSearchText)}" placeholder="🔎 Buscar orden por folio, cliente u obra…" style="flex:1;min-width:200px;padding:9px 12px;border:1px solid var(--border);border-radius:8px;font:inherit;background:var(--surface);color:var(--ink);"></div>`;
-    return syncBanner + filterBar + searchBox + duePanel + readyPanel + sections.map(sec=>`
+    return syncBanner + filterBar + searchBox + renderBreakPanel() + duePanel + readyPanel + sections.map(sec=>`
       <div class="panel">
         <div class="panel-head" style="border-left:4px solid ${sec.group.color};">
           <h3>${sec.group.label}</h3>
@@ -2881,6 +3001,7 @@
      nota del avance de Gabinete dice "falta…" (ej. "Faltan datos en humedad"). */
   function gabFaltanDatos(o){
     if(o.gabFlag==='faltanDatos') return true;
+    if(concreteHasFaltan(o)) return true;
     const pr = progressOf(o,'gab');
     return !!(pr && /falta/i.test(pr.note||''));
   }
@@ -2964,6 +3085,7 @@
       <div class="order-row-main">
         <div class="order-row-client">${esc(o.client)}${o.project?' · '+esc(o.project):''}</div>
         <div class="row-sub">${subBits.join(' · ')}</div>
+        ${(isConcreteOrder(o) && ['lista','gabinete'].includes(o.currentStage)) ? `<div class="row-sub" style="margin-top:3px;">${concreteStatusHtml(o)}</div>` : ''}
       </div>
       <div class="order-row-meta">
         <span class="pill ${statusClass(o.priority)}">${esc(o.priority)||''}</span>
@@ -3494,7 +3616,7 @@
     }
   }
 
-  /* ============ MUESTRAS (recolección + pruebas de 7, 14 y 21–28 días) ============
+  /* ============ MUESTRAS (recolección + pruebas de 7, 14 y 28 días) ============
      Pensado sobre todo para órdenes de concreto (compresión/flexión), pero
      sirve para cualquier orden que maneje varias muestras. Visible para
      todo el que vea el detalle de la orden (campo y laboratorio incluidos),
@@ -3502,7 +3624,7 @@
   const SAMPLE_TESTS = [
     {key:'t7',  label:'7 días'},
     {key:'t14', label:'14 días'},
-    {key:'t28', label:'21–28 días'}
+    {key:'t28', label:'28 días'}
   ];
   function renderSampleTest(s, t){
     const done = !!s[t.key];
@@ -3513,7 +3635,15 @@
         <input type="checkbox" data-sample-test="${t.key}" data-sample-id="${s.id}" ${done?'checked':''}>
         Prueba ${t.label}
       </label>
-      ${done && at ? `<span class="row-sub">${by?esc(by)+' · ':''}${fmtDateTime(at)}${s[t.key+'Del']?' · 📦 entregada':' · 📄 lista para entregar'}</span>` : ''}
+      ${done && at ? `<span class="row-sub">${by?esc(by)+' · ':''}${fmtDateTime(at)}${s[t.key+'Del']?' · 📦 entregada':''}</span>` : ''}
+      ${done ? (()=>{ const g = s[t.key+'Gab'], gb = s[t.key+'GabBy'];
+        return `<span style="display:inline-flex;gap:5px;align-items:center;flex-wrap:wrap;">
+          <span class="row-sub">Gabinete:</span>
+          <button class="btn btn-sm ${g==='ok'?'':'btn-ghost'}" style="${g==='ok'?'background:var(--good);color:#fff;border-color:var(--good);':''}" data-sample-gab="ok" data-test="${t.key}" data-sample-id="${s.id}">✅ Datos completos</button>
+          <button class="btn btn-sm ${g==='falta'?'':'btn-ghost'}" style="${g==='falta'?'background:var(--danger);color:#fff;border-color:var(--danger);':''}" data-sample-gab="falta" data-test="${t.key}" data-sample-id="${s.id}">📝 Faltan datos</button>
+          ${g==='falta' ? `<span style="color:var(--danger);font-size:12.5px;font-weight:600;">${s[t.key+'GabNote']?esc(s[t.key+'GabNote']):'(sin especificar)'}</span>` : ''}
+          ${g ? `<span class="row-sub">${gb?esc(gb):''}</span>` : `<span class="row-sub" style="color:var(--accent);">🔎 por revisar</span>`}
+        </span>`; })() : ''}
     </div>`;
   }
   function renderOrderSamples(o){
@@ -3521,6 +3651,7 @@
     return `
       <div class="order-meta" style="border-top:1px solid var(--border);border-bottom:none;padding-top:14px;margin-top:14px;">
         <div class="row-title" style="font-size:13.5px;margin-bottom:8px;">🧪 Muestras (${samples.length})</div>
+        ${isConcreteOrder(o) && samples.length ? `<div style="padding:8px 10px;margin-bottom:8px;border:1px solid var(--border);border-radius:8px;font-size:12.5px;line-height:1.7;">${concreteStatusHtml(o)}</div>` : ''}
         ${samples.length ? samples.map((s,i)=>`
           <div class="attn-row" style="align-items:flex-start;flex-wrap:wrap;gap:10px;">
             <div style="flex:1;min-width:200px;">
@@ -3603,7 +3734,28 @@
         const id = chk.dataset.sampleId;
         const key = chk.dataset.sampleTest; // 't7' | 't14' | 't28'
         const samples = (latest().samples||[]).map(s=> s.id===id
-          ? {...s, [key]: chk.checked, [key+'At']: chk.checked ? new Date().toISOString() : null, [key+'By']: chk.checked ? who : null}
+          ? {...s, [key]: chk.checked, [key+'At']: chk.checked ? new Date().toISOString() : null, [key+'By']: chk.checked ? who : null,
+             ...(chk.checked ? {} : {[key+'Gab']:null, [key+'GabNote']:null, [key+'GabBy']:null, [key+'GabAt']:null})}
+          : s);
+        await saveSamples(samples);
+      });
+    });
+    /* Gabinete revisa cada prueba que ya salió de laboratorio: datos completos o
+       qué datos faltan. Volver a picar el mismo botón lo regresa a "por revisar". */
+    document.querySelectorAll('[data-sample-gab]').forEach(btn=>{
+      btn.addEventListener('click', async ()=>{
+        const who = requirePersonName(); if(!who) return;
+        const id = btn.dataset.sampleId, key = btn.dataset.test, val = btn.dataset.sampleGab;
+        const cur = (latest().samples||[]).find(s=>s.id===id); if(!cur) return;
+        let next = val, note = null;
+        if(cur[key+'Gab']===val) next = null;
+        else if(val==='falta'){
+          note = prompt('¿Qué datos faltan en esta prueba? (ej. peso del cilindro, carga de ruptura, fecha de colado)', cur[key+'GabNote']||'');
+          if(note===null) return;
+          note = note.trim();
+        }
+        const samples = (latest().samples||[]).map(s=> s.id===id
+          ? {...s, [key+'Gab']: next, [key+'GabNote']: next==='falta' ? note : null, [key+'GabBy']: next ? who : null, [key+'GabAt']: next ? new Date().toISOString() : null}
           : s);
         await saveSamples(samples);
       });
