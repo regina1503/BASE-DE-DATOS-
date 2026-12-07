@@ -2978,8 +2978,8 @@
           <span class="badge-count">${sec.items.length}</span>
         </div>
         ${sec.items.length
-          ? ((sec.group.stages.includes('gabinete') && viewerIsGabineteOwner())
-              ? gabineteRowsForOwner(sec.items, sec.group.stages.length>1)
+          ? (sec.group.stages.includes('gabinete')
+              ? (viewerIsGabineteOwner() ? gabineteRowsForOwner(sec.items, sec.group.stages.length>1) : gabineteRowsByPlace(sec.items, sec.group.stages.length>1))
               : orderRowsGrouped(sec.items, sec.group.stages.length>1, sec.group.stages.includes('laboratorio'), sec.group.stages.includes('porEntregar')))
           : `<div class="empty-state" style="padding:20px"><p>Sin órdenes en esta etapa.</p></div>`}
       </div>
@@ -3022,10 +3022,54 @@
     const resto  = rest0.filter(o=> !gabFaltanDatos(o) && !(gabPct(o)>0));
     const head = (txt,n,color)=> `<div class="client-group-head gab-subgroup-head" style="padding:10px 18px 4px;font-size:12.5px;font-weight:800;color:${color};text-transform:uppercase;letter-spacing:.04em;border-top:1px solid var(--border);">${txt} · ${n}</div>`;
     let html = '';
-    if(noEnc.length)  html += head('🔒 No la encuentro (solo tú lo ves)', noEnc.length, 'var(--warn)') + noEnc.map(o=>orderRowHtml(o, showStageTag, false)).join('');
-    if(faltan.length) html += head('📝 Faltan datos', faltan.length, 'var(--danger)') + faltan.map(o=>orderRowHtml(o, showStageTag, false)).join('');
-    if(avance.length) html += head('📈 Con avance', avance.length, 'var(--accent)') + avance.map(o=>orderRowHtml(o, showStageTag, false)).join('');
-    if(resto.length)  html += ((noEnc.length||faltan.length||avance.length) ? head('🗂️ Sin avance todavía', resto.length, 'var(--ink-faint)') : '') + orderRowsGrouped(resto, showStageTag, false);
+    if(noEnc.length)  html += head('🔒 No la encuentro (solo tú lo ves)', noEnc.length, 'var(--warn)') + gabineteRowsByPlace(noEnc, showStageTag);
+    if(faltan.length) html += head('📝 Faltan datos', faltan.length, 'var(--danger)') + gabineteRowsByPlace(faltan, showStageTag);
+    if(avance.length) html += head('📈 Con avance', avance.length, 'var(--accent)') + gabineteRowsByPlace(avance, showStageTag);
+    if(resto.length)  html += ((noEnc.length||faltan.length||avance.length) ? head('🗂️ Sin avance todavía', resto.length, 'var(--ink-faint)') : '') + gabineteRowsByPlace(resto, showStageTag);
+    return html;
+  }
+  /* Solo en Gabinete: las órdenes del mismo cliente y misma obra/lugar van
+     juntas (ej. "Calle Santa Martha"), y dentro de ese lugar se separan por
+     servicio — primero todas las de Compactación, debajo las de Compresión,
+     etc. (en el orden de la lista de servicios). Se respeta el orden en que
+     ya venían los lugares (el de movimiento más reciente primero). */
+  function gabPlaceKey(o){
+    const norm = x=> (x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim().toLowerCase().replace(/\s+/g,' ');
+    return norm(o.client)+'|'+norm(o.project);
+  }
+  function gabServiceKey(o){
+    const list = orderServices(o);
+    return list.length ? list.join(' + ') : 'Sin servicio';
+  }
+  function gabServiceRank(name){
+    const opts = SCHEMAS.orders.fields.find(f=>f.key==='serviceType').options;
+    const first = String(name).split(' + ')[0];
+    const i = opts.indexOf(first);
+    return i<0 ? 999 : i;
+  }
+  function gabineteRowsByPlace(items, showStageTag){
+    const places = [];
+    const byPlace = {};
+    items.forEach(o=>{
+      const k = gabPlaceKey(o);
+      if(!byPlace[k]){ byPlace[k] = []; places.push(k); }
+      byPlace[k].push(o);
+    });
+    let html = '';
+    places.forEach(k=>{
+      const run = byPlace[k];
+      if(run.length===1){ html += orderRowHtml(run[0], showStageTag, false); return; }
+      const o0 = run[0];
+      html += `<div class="client-group-head" style="padding:10px 18px 2px;font-size:12.5px;font-weight:800;color:var(--ink);border-top:1px solid var(--border);">📍 ${esc(o0.client||'Sin cliente')}${o0.project?' · '+esc(o0.project):''} <span style="color:var(--ink-faint);font-weight:600;">· ${run.length} órdenes</span></div>`;
+      const svcs = [];
+      const bySvc = {};
+      run.forEach(o=>{ const s = gabServiceKey(o); if(!bySvc[s]){ bySvc[s] = []; svcs.push(s); } bySvc[s].push(o); });
+      svcs.sort((a,b)=> gabServiceRank(a)-gabServiceRank(b) || a.localeCompare(b));
+      svcs.forEach(sv=>{
+        html += `<div class="client-group-head" style="padding:6px 18px 2px 30px;font-size:11.5px;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.04em;">🧪 ${esc(sv)} · ${bySvc[sv].length}</div>`;
+        html += bySvc[sv].map(o=>orderRowHtml(o, showStageTag, false)).join('');
+      });
+    });
     return html;
   }
   /* En "Lista para entregar al cliente" las órdenes del mismo cliente se
