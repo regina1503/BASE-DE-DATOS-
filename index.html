@@ -3477,7 +3477,7 @@
     document.getElementById('orderModalBody').innerHTML = `
       <div class="order-meta">
         <div class="row-title" style="font-size:15px">${esc(o.client)}${o.project?' · '+esc(o.project):''}</div>
-        <div class="row-sub">${orderServices(o).length>1 ? orderServices(o).map((x,i)=>(i+1)+'. '+esc(x)).join('<br>') : esc(o.serviceType)||''}</div>
+        <div class="row-sub">${orderServices(o).length>1 ? orderServices(o).map((x,i)=>(i+1)+'. '+esc(serviceLabel(o,i))).join('<br>') : (orderServices(o).length ? esc(serviceLabel(o,0)) : '')}</div>
         ${orderOwner(o)?`<div class="row-sub">👷 ${(o.currentStage==='gabinete'||o.currentStage==='lista')?'Gabinete a cargo de':(o.currentStage==='porEntregar'||o.currentStage==='entregada')?'Entrega al cliente a cargo de':'La hará'}: ${esc(orderOwner(o))}</div>`:''}
         ${o.scheduledDate?`<div class="row-sub">📅 Trabajo programado: ${fmtDate(o.scheduledDate)}${schedTime(o)}${o.scheduledDate===TODAY?' (hoy)':''}</div>`:''}
         <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
@@ -3801,8 +3801,9 @@
     const n = Math.max((o.samples||[]).length, 1);
     const parts = [], noPrice = [];
     let total = 0;
-    services.forEach(name=>{
-      const r = priceOneService(name, n);
+    services.forEach((name,i)=>{
+      const calas = isCompactionService(name) ? Number(((o.serviceDetails||[])[i]||{}).calas)||0 : 0;
+      const r = priceOneService(name, calas>0 ? calas : n);
       if(r){ total += r.total; parts.push(services.length>1 ? `${name}: ${money(r.total)} (${r.detail})` : r.detail); }
       else noPrice.push(name);
     });
@@ -4085,6 +4086,7 @@
       const data = {};
       schema.fields.forEach(f=>{ data[f.key] = document.getElementById('f_'+f.key).value; });
       data.services = getServices ? getServices() : [];
+      data.serviceDetails = (getServices && getServices.details) ? getServices.details() : [];
       data.serviceType = data.services.join(' + ');
       data.folio = suggested; // el folio siempre es el generado, aunque el campo esté deshabilitado
       data.currentStage = 'girada';
@@ -4112,6 +4114,7 @@
       const data = {};
       schema.fields.forEach(f=>{ data[f.key] = document.getElementById('f_'+f.key).value; });
       data.services = getServices ? getServices() : [];
+      data.serviceDetails = (getServices && getServices.details) ? getServices.details() : [];
       data.serviceType = data.services.join(' + ');
       const reassigned = data.assignedTo && data.assignedTo!==o.assignedTo;
       await patchDoc('orders', o.id, data);
@@ -4358,7 +4361,8 @@
          unido en o.serviceType ("A + B"). */
       const list = doc ? orderServices(doc) : [];
       const initial = list.length ? list : [f.default || f.options[0]];
-      return `<div class="field" id="svcEditor" data-initial='${esc(JSON.stringify(initial))}'>
+      const dets = (doc && Array.isArray(doc.serviceDetails)) ? doc.serviceDetails : [];
+      return `<div class="field" id="svcEditor" data-initial='${esc(JSON.stringify(initial))}' data-dets='${esc(JSON.stringify(dets))}'>
         <label>${f.label}</label>
         <div id="svcList"></div>
         <button type="button" class="btn btn-ghost btn-sm" id="svcAddBtn" style="margin-top:6px;">+ Agregar otro servicio</button>
@@ -4443,27 +4447,76 @@
     if(Array.isArray(o.services) && o.services.length) return o.services.filter(Boolean);
     return o.serviceType ? [o.serviceType] : [];
   }
+  /* ---- Compactación en campo: número de calas y capa ----
+     Solo ese servicio pregunta, en una línea corta debajo del servicio,
+     cuántas calas y en qué capa (Base, Terreno natural, Subrasante u Otro).
+     Se guarda en o.serviceDetails[i], alineado con o.services[i]. */
+  const COMPACTION_SERVICE = 'Compactación en campo';
+  const COMPACTION_LAYERS = ['Base','Terreno natural','Subrasante','Otro'];
+  function isCompactionService(name){ return /compactaci[oó]n en campo/i.test(name||''); }
+  function compactionText(d){
+    if(!d) return '';
+    const parts = [];
+    if(Number(d.calas)>0) parts.push(d.calas+' cala'+(Number(d.calas)===1?'':'s'));
+    const capa = d.capa==='Otro' ? (d.capaOtro||'Otro') : d.capa;
+    if(capa) parts.push(capa);
+    return parts.join(' · ');
+  }
+  function serviceLabel(o, i){
+    const name = orderServices(o)[i] || '';
+    const d = (o.serviceDetails||[])[i];
+    const extra = isCompactionService(name) ? compactionText(d) : '';
+    return extra ? name+' ('+extra+')' : name;
+  }
   /* Editor de servicios múltiples dentro del formulario de la orden. */
   function bindServiceEditor(){
     const box = document.getElementById('svcEditor'); if(!box) return;
     const opts = SCHEMAS.orders.fields.find(f=>f.key==='serviceType').options;
-    let vals = [];
+    let vals = [], dets = [];
     try{ vals = JSON.parse(box.dataset.initial); }catch(e){ vals = [opts[0]]; }
+    try{ dets = JSON.parse(box.dataset.dets||'[]'); }catch(e){ dets = []; }
+    vals.forEach((v,i)=>{ if(!dets[i] || typeof dets[i]!=='object') dets[i] = {}; });
     const hidden = document.getElementById('f_serviceType');
     const listEl = document.getElementById('svcList');
     function sync(){ hidden.value = vals.filter(Boolean).join(' + '); }
+    function compRow(i){
+      const d = dets[i]||{};
+      return `<div class="svc-comp" style="display:flex;gap:6px;margin:-2px 0 8px 24px;align-items:center;flex-wrap:wrap;font-size:13px;">
+        <label style="margin:0;display:flex;align-items:center;gap:4px;">Calas <input type="number" min="1" step="1" inputmode="numeric" class="svc-calas" data-i="${i}" value="${esc(d.calas||'')}" placeholder="#" style="width:64px;"></label>
+        <select class="svc-capa" data-i="${i}" style="flex:1;min-width:120px;">
+          <option value="">— Capa —</option>
+          ${COMPACTION_LAYERS.map(c=>`<option value="${c}" ${c===d.capa?'selected':''}>${c}</option>`).join('')}
+        </select>
+        ${d.capa==='Otro' ? `<input type="text" class="svc-capa-otro" data-i="${i}" value="${esc(d.capaOtro||'')}" placeholder="¿Cuál?" style="flex:1;min-width:100px;">` : ''}
+      </div>`;
+    }
     function draw(){
       listEl.innerHTML = vals.map((v,i)=>`<div class="svc-row" style="display:flex;gap:6px;margin-bottom:6px;align-items:center;">
         <span class="row-sub" style="min-width:18px;">${i+1}.</span>
         <select class="svc-select" data-i="${i}" style="flex:1;min-width:0;">${opts.map(o=>`<option value="${esc(o)}" ${o===v?'selected':''}>${esc(o)}</option>`).join('')}${v && !opts.includes(v) ? `<option value="${esc(v)}" selected>${esc(v)}</option>` : ''}</select>
         ${vals.length>1 ? `<button type="button" class="btn btn-sm btn-danger-text" data-svc-remove="${i}">Quitar</button>` : ''}
-      </div>`).join('');
-      listEl.querySelectorAll('.svc-select').forEach(sel=> sel.addEventListener('change', ()=>{ vals[Number(sel.dataset.i)] = sel.value; sync(); }));
-      listEl.querySelectorAll('[data-svc-remove]').forEach(b=> b.addEventListener('click', ()=>{ vals.splice(Number(b.dataset.svcRemove),1); draw(); sync(); }));
+      </div>${isCompactionService(v) ? compRow(i) : ''}`).join('');
+      listEl.querySelectorAll('.svc-select').forEach(sel=> sel.addEventListener('change', ()=>{ vals[Number(sel.dataset.i)] = sel.value; draw(); sync(); }));
+      listEl.querySelectorAll('[data-svc-remove]').forEach(b=> b.addEventListener('click', ()=>{ const i=Number(b.dataset.svcRemove); vals.splice(i,1); dets.splice(i,1); draw(); sync(); }));
+      listEl.querySelectorAll('.svc-calas').forEach(inp=> inp.addEventListener('input', ()=>{ dets[Number(inp.dataset.i)].calas = inp.value; }));
+      listEl.querySelectorAll('.svc-capa').forEach(sel=> sel.addEventListener('change', ()=>{ const i=Number(sel.dataset.i); dets[i].capa = sel.value; if(sel.value!=='Otro') delete dets[i].capaOtro; draw(); if(sel.value==='Otro'){ const t=listEl.querySelector('.svc-capa-otro[data-i="'+i+'"]'); if(t) t.focus(); } }));
+      listEl.querySelectorAll('.svc-capa-otro').forEach(inp=> inp.addEventListener('input', ()=>{ dets[Number(inp.dataset.i)].capaOtro = inp.value; }));
     }
-    document.getElementById('svcAddBtn').onclick = ()=>{ vals.push(opts[0]); draw(); sync(); };
+    document.getElementById('svcAddBtn').onclick = ()=>{ vals.push(opts[0]); dets.push({}); draw(); sync(); };
     draw(); sync();
-    return ()=> vals.filter(Boolean);
+    const get = ()=> vals.filter(Boolean);
+    /* Detalle por servicio, alineado con get(): solo Compactación en campo lleva datos. */
+    get.details = ()=> vals.map((v,i)=>{
+      if(!v) return null;
+      if(!isCompactionService(v)) return {};
+      const d = dets[i]||{};
+      const out = {};
+      const n = parseInt(d.calas,10); if(n>0) out.calas = n;
+      if(d.capa) out.capa = d.capa;
+      if(d.capa==='Otro' && (d.capaOtro||'').trim()) out.capaOtro = d.capaOtro.trim();
+      return out;
+    }).filter(x=>x!==null);
+    return get;
   }
   function closeModal(){ overlay.hidden = true; editing = {col:null,id:null}; }
   document.getElementById('modalClose').addEventListener('click', closeModal);
