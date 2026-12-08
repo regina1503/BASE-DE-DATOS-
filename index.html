@@ -2615,7 +2615,8 @@
     {label:'Aceptada',             color: stageInfo('aceptada').color,     stages:['aceptada']},
     {label:'Trabajo de campo',     color: stageInfo('campo').color,        stages:['campo']},
     {label:'Laboratorio',          color: stageInfo('laboratorio').color,  stages:['laboratorio','analisis']},
-    {label:'Gabinete (Regina Contreras)', color: stageInfo('gabinete').color, stages:['lista','gabinete']},
+    {label:'Gabinete (Regina Contreras)', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>!isSoilMechanicsOrder(o)},
+    {label:'Gabinete · Mecánica de suelos (Claudia Torres)', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>isSoilMechanicsOrder(o), soil:true},
     {label:'Lista para entregar al cliente (Claudia Torres)', color: stageInfo('porEntregar').color, stages:['porEntregar']},
     {label:'Entregada al cliente (Claudia Torres)', color: stageInfo('entregada').color,    stages:['entregada']}
   ];
@@ -2935,6 +2936,7 @@
     const sections = ORDER_GROUPS.map(g=>({
       group:g,
       items: state.orders.filter(o=>g.stages.includes(o.currentStage) || (g.stages.includes('laboratorio') && labPending(o)))
+        .filter(o=> !g.only || g.only(o))
         .filter(o=> !ordersFilterMine || isMine(o))
         .sort(byClientThenDate)
     })).filter(sec=> !ordersFilterMine || sec.items.length);
@@ -2987,7 +2989,7 @@
         </div>
         ${sec.items.length
           ? (sec.group.stages.includes('gabinete')
-              ? (viewerIsGabineteOwner() ? gabineteRowsForOwner(sec.items, sec.group.stages.length>1) : gabineteRowsByPlace(sec.items, sec.group.stages.length>1))
+              ? ((viewerIsGabineteOwner() && !sec.group.soil) ? gabineteRowsForOwner(sec.items, sec.group.stages.length>1) : gabineteRowsByPlace(sec.items, sec.group.stages.length>1))
               : orderRowsGrouped(sec.items, sec.group.stages.length>1, sec.group.stages.includes('laboratorio'), sec.group.stages.includes('porEntregar')))
           : `<div class="empty-state" style="padding:20px"><p>Sin órdenes en esta etapa.</p></div>`}
       </div>
