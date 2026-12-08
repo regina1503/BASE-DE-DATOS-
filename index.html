@@ -3035,7 +3035,10 @@
      ya venían los lugares (el de movimiento más reciente primero). */
   function gabPlaceKey(o){
     const norm = x=> (x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim().toLowerCase().replace(/\s+/g,' ');
-    return norm(o.client)+'|'+norm(o.project);
+    /* Lo principal es la obra/proyecto (aunque el cliente esté escrito
+       distinto); si la orden no tiene obra, se junta por cliente. */
+    const obra = norm(o.project);
+    return obra ? 'obra:'+obra : 'cliente:'+norm(o.client);
   }
   function gabServiceKey(o){
     const list = orderServices(o);
@@ -3050,6 +3053,10 @@
   function gabineteRowsByPlace(items, showStageTag){
     const places = [];
     const byPlace = {};
+    /* Los lugares del mismo cliente quedan uno junto al otro. */
+    const clientOrder = [];
+    items.forEach(o=>{ const c=(o.client||'').trim().toLowerCase(); if(!clientOrder.includes(c)) clientOrder.push(c); });
+    items = [...items].sort((a,b)=> clientOrder.indexOf((a.client||'').trim().toLowerCase()) - clientOrder.indexOf((b.client||'').trim().toLowerCase()));
     items.forEach(o=>{
       const k = gabPlaceKey(o);
       if(!byPlace[k]){ byPlace[k] = []; places.push(k); }
@@ -3060,7 +3067,11 @@
       const run = byPlace[k];
       if(run.length===1){ html += orderRowHtml(run[0], showStageTag, false); return; }
       const o0 = run[0];
-      html += `<div class="client-group-head" style="padding:10px 18px 2px;font-size:12.5px;font-weight:800;color:var(--ink);border-top:1px solid var(--border);">📍 ${esc(o0.client||'Sin cliente')}${o0.project?' · '+esc(o0.project):''} <span style="color:var(--ink-faint);font-weight:600;">· ${run.length} órdenes</span></div>`;
+      const clients = [];
+      run.forEach(o=>{ const c=(o.client||'').trim(); if(c && !clients.some(x=>x.toLowerCase()===c.toLowerCase())) clients.push(c); });
+      const clientTxt = clients.length>2 ? clients.slice(0,2).join(', ')+' y '+(clients.length-2)+' más' : (clients.join(', ') || 'Sin cliente');
+      const title = o0.project ? '🏗️ '+esc(o0.project)+' <span style="font-weight:600;">· 👤 '+esc(clientTxt)+'</span>' : '👤 '+esc(clientTxt)+' <span style="font-weight:600;color:var(--ink-faint);">(sin obra)</span>';
+      html += `<div class="client-group-head" style="padding:10px 18px 2px;font-size:12.5px;font-weight:800;color:var(--ink);border-top:1px solid var(--border);">${title} <span style="color:var(--ink-faint);font-weight:600;">· ${run.length} órdenes</span></div>`;
       const svcs = [];
       const bySvc = {};
       run.forEach(o=>{ const s = gabServiceKey(o); if(!bySvc[s]){ bySvc[s] = []; svcs.push(s); } bySvc[s].push(o); });
