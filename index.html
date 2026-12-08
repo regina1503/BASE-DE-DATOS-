@@ -429,7 +429,25 @@
   /* Guarda una copia de la página en el teléfono para que abra sin internet
      o con datos móviles lentos (ver sw.js). */
   if('serviceWorker' in navigator){
-    window.addEventListener('load', ()=>{ navigator.serviceWorker.register('./sw.js').catch(()=>{}); });
+    window.addEventListener('load', ()=>{
+      navigator.serviceWorker.register('./sw.js', {updateViaCache:'none'})
+        .then(reg=>{ try{ reg.update(); }catch(e){} }).catch(()=>{});
+    });
+    /* Cuando llega una versión nueva de la página (sw.js nuevo), se recarga
+       sola para que nadie se quede con una copia vieja — pero solo si no hay
+       un formulario abierto, para no perder lo que se está capturando. */
+    const hadController = !!navigator.serviceWorker.controller;
+    let cgReloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', ()=>{
+      if(!hadController || cgReloaded) return;
+      const busy = ()=>{
+        const formOpen = Array.from(document.querySelectorAll('.modal-overlay')).some(o=>!o.hidden && o.id!=='viewerOverlay');
+        const typing = document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.closest('#lockOverlay');
+        return formOpen || typing;
+      };
+      const tryReload = ()=>{ if(cgReloaded) return; if(busy()){ setTimeout(tryReload, 15000); return; } cgReloaded = true; location.reload(); };
+      tryReload();
+    });
   }
 </script>
 </head>
@@ -4924,19 +4942,36 @@
     }));
   }
   document.addEventListener('visibilitychange', ()=>{
-    if(document.hidden){ hiddenAt = Date.now(); return; }
+    if(document.hidden){ markHidden(); return; }
     checkSessionValidity();
-    if(!lockOpen && hiddenAt && Date.now() - hiddenAt > LOCK_AFTER_HIDDEN_MS) showLock();
-    hiddenAt = null;
+    lockIfAwayTooLong();
   });
 
-  /* ============ BOOT ============ */
-  renderAll(); // pinta de inmediato con la copia local (funciona sin internet)
-  initStore(); // luego intenta conectar a la nube y sincronizar
+  /* Al volver a la página (celular que la tenía guardada en segundo plano o
+     que la "restaura" sin recargarla), si pasaron más de 5 minutos se pide
+     el PIN otra vez. La hora se guarda en el teléfono por si el navegador
+     cierra la pestaña mientras tanto. */
+  const HIDDEN_AT_KEY = 'cg_hidden_at';
+  function markHidden(){ hiddenAt = Date.now(); writeJSON(HIDDEN_AT_KEY, hiddenAt); }
+  function lockIfAwayTooLong(){
+    const t = hiddenAt || Number(readJSON(HIDDEN_AT_KEY, 0)) || 0;
+    if(!lockOpen && t && Date.now() - t > LOCK_AFTER_HIDDEN_MS) showLock();
+    hiddenAt = null;
+    writeJSON(HIDDEN_AT_KEY, 0);
+  }
+  window.addEventListener('pagehide', markHidden);
+  window.addEventListener('pageshow', e=>{ if(e.persisted){ checkSessionValidity(); lockIfAwayTooLong(); if(!readPin()) showLock(); } });
+
+  /* ============ BOOT ============
+     El PIN va PRIMERO y encima de todo: si algo de lo demás fallara al
+     abrir (por ejemplo en un celular con datos raros), la página igual
+     queda bloqueada hasta poner el PIN. */
+  try{ showLock(); }catch(e){ console.error('lock', e); document.getElementById('lockOverlay').hidden = false; }
+  try{ renderAll(); }catch(e){ console.error('boot render', e); } // pinta de inmediato con la copia local (funciona sin internet)
+  try{ initStore(); }catch(e){ console.error('boot store', e); } // luego intenta conectar a la nube y sincronizar
   /* Siempre, al abrir la página, lo primero es preguntar quién eres (con el
      nombre recordado ya seleccionado, para confirmar con un clic). */
-  openViewerPrompt(true);
-  showLock(); // el PIN va encima de todo, incluso de "¿Quién eres?"
+  try{ openViewerPrompt(true); }catch(e){ console.error('boot viewer', e); }
   if(bootSessionEnded) sessionNotice(sessionEndedText(bootSessionEnded));
 })();
 </script>

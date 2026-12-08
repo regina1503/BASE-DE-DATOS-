@@ -5,7 +5,7 @@
    - Firebase y tipografías: se usan de la copia guardada (no cambian).
    - Los datos de Firestore NO pasan por aquí: Firebase ya guarda su propia
      copia en el teléfono. */
-const CACHE = 'cg-v1';
+const CACHE = 'cg-v2';
 const CORE = ['./', './index.html'];
 const LIBS = [
   'https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js',
