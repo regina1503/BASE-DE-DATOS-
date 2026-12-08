@@ -2628,8 +2628,16 @@
      nombre. (Si a una orden entregada aún le faltan pruebas, el laboratorio
      sigue viéndola como suya por esas pruebas — ver isMine.) */
   const DELIVERY_OWNER = 'Claudia Torres Sierra';
+  /* Excepción: el Gabinete de las órdenes de Mecánica de suelos lo hace
+     Claudia Torres Sierra, no Regina (siguen en la etapa Gabinete, pero a
+     nombre de Claudia: le salen en su agenda y en "Mis pendientes"). */
+  const SOIL_MECHANICS_REGEX = /mec[aá]nica de suelos/i;
+  function isSoilMechanicsOrder(o){
+    return !!o && (orderServices(o).some(x=>SOIL_MECHANICS_REGEX.test(x)) || SOIL_MECHANICS_REGEX.test(o.serviceType||''));
+  }
+  function gabineteOwnerFor(o){ return isSoilMechanicsOrder(o) ? DELIVERY_OWNER : GABINETE_OWNER; }
   function orderOwner(o){
-    if(o.currentStage==='gabinete' || o.currentStage==='lista') return GABINETE_OWNER;
+    if(o.currentStage==='gabinete' || o.currentStage==='lista') return gabineteOwnerFor(o);
     if(o.currentStage==='porEntregar') return DELIVERY_OWNER;
     if(o.currentStage==='entregada') return labPending(o) ? (o.assignedTo||'') : DELIVERY_OWNER;
     return o.assignedTo||'';
@@ -3014,6 +3022,9 @@
     return !!(pr && /falta/i.test(pr.note||''));
   }
   function gabineteRowsForOwner(items, showStageTag){
+    /* Las de Mecánica de suelos son de Claudia: van aparte, al final. */
+    const deClaudia = items.filter(o=> isSoilMechanicsOrder(o));
+    items = items.filter(o=> !isSoilMechanicsOrder(o));
     const noEnc  = items.filter(o=> o.gabPrivNoEncuentro);
     const rest0  = items.filter(o=> !o.gabPrivNoEncuentro);
     const faltan = rest0.filter(o=> gabFaltanDatos(o));
@@ -3026,6 +3037,7 @@
     if(faltan.length) html += head('📝 Faltan datos', faltan.length, 'var(--danger)') + gabineteRowsByPlace(faltan, showStageTag);
     if(avance.length) html += head('📈 Con avance', avance.length, 'var(--accent)') + gabineteRowsByPlace(avance, showStageTag);
     if(resto.length)  html += ((noEnc.length||faltan.length||avance.length) ? head('🗂️ Sin avance todavía', resto.length, 'var(--ink-faint)') : '') + gabineteRowsByPlace(resto, showStageTag);
+    if(deClaudia.length) html += head('🧭 Mecánica de suelos · a cargo de Claudia', deClaudia.length, 'var(--ink-faint)') + gabineteRowsByPlace(deClaudia, showStageTag);
     return html;
   }
   /* Solo en Gabinete: las órdenes del mismo cliente y misma obra/lugar van
