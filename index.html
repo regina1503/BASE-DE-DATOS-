@@ -2615,7 +2615,9 @@
     {label:'Aceptada',             color: stageInfo('aceptada').color,     stages:['aceptada']},
     {label:'Trabajo de campo',     color: stageInfo('campo').color,        stages:['campo']},
     {label:'Laboratorio',          color: stageInfo('laboratorio').color,  stages:['laboratorio','analisis']},
-    {label:'Gabinete (Regina Contreras)', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>!isSoilMechanicsOrder(o)},
+    {label:'Gabinete · Compactación en campo (Regina Contreras)', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>gabKind(o)==='compactacion'},
+    {label:'Gabinete · Concreto (Regina Contreras)', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>gabKind(o)==='concreto'},
+    {label:'Gabinete · Otros servicios (Regina Contreras)', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>gabKind(o)==='otros', hideEmpty:true},
     {label:'Gabinete · Mecánica de suelos (Claudia Torres)', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>isSoilMechanicsOrder(o), soil:true},
     {label:'Lista para entregar al cliente (Claudia Torres)', color: stageInfo('porEntregar').color, stages:['porEntregar']},
     {label:'Entregada al cliente (Claudia Torres)', color: stageInfo('entregada').color,    stages:['entregada']}
@@ -2635,6 +2637,16 @@
   const SOIL_MECHANICS_REGEX = /mec[aá]nica de suelos/i;
   function isSoilMechanicsOrder(o){
     return !!o && (orderServices(o).some(x=>SOIL_MECHANICS_REGEX.test(x)) || SOIL_MECHANICS_REGEX.test(o.serviceType||''));
+  }
+  /* En Gabinete las órdenes se dividen por tipo: Mecánica de suelos (de
+     Claudia), Concreto, Compactación en campo y el resto. Si una orden trae
+     concreto y compactación juntas, va con Concreto (lleva pruebas a 7/14/28). */
+  function gabKind(o){
+    if(isSoilMechanicsOrder(o)) return 'suelos';
+    const txt = orderServices(o).join(' + ') || (o.serviceType||'');
+    if(CONCRETE_SERVICE_REGEX.test(txt)) return 'concreto';
+    if(/compactaci[oó]n en campo/i.test(txt)) return 'compactacion';
+    return 'otros';
   }
   function gabineteOwnerFor(o){ return isSoilMechanicsOrder(o) ? DELIVERY_OWNER : GABINETE_OWNER; }
   function orderOwner(o){
@@ -2939,7 +2951,7 @@
         .filter(o=> !g.only || g.only(o))
         .filter(o=> !ordersFilterMine || isMine(o))
         .sort(byClientThenDate)
-    })).filter(sec=> !ordersFilterMine || sec.items.length);
+    })).filter(sec=> (!ordersFilterMine && !sec.group.hideEmpty) || sec.items.length);
     if(ordersFilterMine && !sections.length){
       return syncBanner + filterBar + `<div class="panel"><div class="empty-state">
         <div class="glyph">✓</div>
