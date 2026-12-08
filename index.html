@@ -1031,11 +1031,11 @@
   /* ---- Seguridad por si se pierde un celular ----
      - La sesión del panel interno se cierra sola tras 4 horas sin usarla.
      - Cada dispositivo tiene su propio PIN para abrir la página; se vuelve
-       a pedir al regresar a la página tras 5 minutos fuera de ella.
+       a pedir tras 30 minutos sin usarla (fuera de la página o con ella abierta sin tocarla).
      - Desde Accesos se puede cerrar la sesión en todos los dispositivos
        (también pasa al cambiar la contraseña). */
   const SESSION_IDLE_MS      = 4*60*60*1000;
-  const LOCK_AFTER_HIDDEN_MS = 5*60*1000;
+  const LOCK_AFTER_HIDDEN_MS = 30*60*1000;
   const PIN_KEY              = 'cg_pin_v1';
   const PIN_TRIES_KEY        = 'cg_pin_tries_v1';
   const PIN_MAX_TRIES        = 5;
@@ -4948,8 +4948,8 @@
   });
 
   /* Al volver a la página (celular que la tenía guardada en segundo plano o
-     que la "restaura" sin recargarla), si pasaron más de 5 minutos se pide
-     el PIN otra vez. La hora se guarda en el teléfono por si el navegador
+     que la "restaura" sin recargarla), si pasaron más de 30 minutos se pide
+     el PIN otra vez. También si se queda abierta 30 minutos sin que nadie la toque. La hora se guarda en el teléfono por si el navegador
      cierra la pestaña mientras tanto. */
   const HIDDEN_AT_KEY = 'cg_hidden_at';
   function markHidden(){ hiddenAt = Date.now(); writeJSON(HIDDEN_AT_KEY, hiddenAt); }
@@ -4960,6 +4960,12 @@
     writeJSON(HIDDEN_AT_KEY, 0);
   }
   window.addEventListener('pagehide', markHidden);
+  let lastActivityAt = Date.now();
+  ['pointerdown','keydown','touchstart','wheel'].forEach(ev=>
+    document.addEventListener(ev, ()=>{ lastActivityAt = Date.now(); }, {capture:true, passive:true}));
+  setInterval(()=>{
+    if(!lockOpen && !document.hidden && Date.now() - lastActivityAt > LOCK_AFTER_HIDDEN_MS) showLock();
+  }, 30000);
   window.addEventListener('pageshow', e=>{ if(e.persisted){ checkSessionValidity(); lockIfAwayTooLong(); if(!readPin()) showLock(); } });
 
   /* ============ BOOT ============
