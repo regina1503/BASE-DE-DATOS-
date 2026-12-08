@@ -1098,6 +1098,9 @@
   const BOOT_AT = new Date().toISOString();
 
   let db = null;
+  /* true si Firebase pudo guardar su copia en el teléfono (IndexedDB): entonces
+     lo que se captura sin señal queda guardado ahí aunque se cierre la página. */
+  let persistenceOk = false;
   let currentTab = 'dashboard';
   let state = cachedState || {tasks:[],receivables:[],employees:[],deliveries:[],appointments:[],orders:[],clients:[],priceList:[]};
   /* Compatibilidad: quien ya tenía una copia local guardada antes de que
@@ -1331,7 +1334,7 @@
          VPN) bloquean la conexión normal de Firestore y la página se queda
          sin datos. Con esto detecta el problema y cambia sola a otro método. */
       try{ if(typeof db.settings==='function') db.settings({experimentalAutoDetectLongPolling:true, merge:true}); }catch(e){}
-      try{ await db.enablePersistence({synchronizeTabs:true}); }
+      try{ await db.enablePersistence({synchronizeTabs:true}); persistenceOk = true; }
       catch(e){ /* varias pestañas abiertas o navegador sin soporte: sigue
                    funcionando, solo sin caché offline avanzada en esta pestaña */ }
     }catch(e){
@@ -1340,13 +1343,15 @@
     }
 
     if(db){
-      setConn(true,'Sincronizado en la nube (Firebase)');
-      await flushPending();
+      updateConnBadge();
+      flushPending();
       try{
-        const snaps = await Promise.all(COLLECTIONS.map(c=>
-          db.collection(c).limit(1).get().catch(()=>({empty:true}))
+        /* Sin señal NO se siembra nada: si no se pudo leer de la nube no
+           sabemos si está vacía, y sembrar ahí metería datos de ejemplo. */
+        const snaps = navigator.onLine === false ? [] : await Promise.all(COLLECTIONS.map(c=>
+          db.collection(c).limit(1).get({source:'server'}).catch(()=>({empty:false, failed:true}))
         ));
-        const allEmpty = snaps.every(s=>s.empty);
+        const allEmpty = snaps.length>0 && snaps.every(s=>s.empty && !s.failed);
         if(allEmpty){
           const seed = seedData();
           await Promise.all(COLLECTIONS.map(c=>
@@ -1358,7 +1363,7 @@
              antes de que existiera la Lista de precios: se siembra aparte,
              una sola vez, sin tocar nada de lo demás. */
           const priceListSnap = snaps[COLLECTIONS.indexOf('priceList')];
-          if(priceListSnap && priceListSnap.empty){
+          if(priceListSnap && priceListSnap.empty && !priceListSnap.failed){
             await Promise.all(REAL_PRICE_LIST.map(doc=>db.collection('priceList').add(doc)));
           }
         }
@@ -1402,8 +1407,7 @@
         const snap = await ref.get();
         const remote = snap.exists ? (snap.data().entries||[]) : [];
         const merged = [...remote, entry].slice(-200);
-        if(snap.exists) await ref.update({entries:merged});
-        else await ref.set({entries:merged});
+        (snap.exists ? ref.update({entries:merged}) : ref.set({entries:merged})).catch(e=>console.error('logAccess', e));
       }catch(e){ console.error('logAccess', e); }
     }
   }
@@ -1714,7 +1718,16 @@
   /* Cola de cambios hechos sin internet: se guardan de inmediato en este
      dispositivo y se sincronizan a la nube la próxima vez que la app
      encuentre conexión (al abrirla de nuevo). */
-  function queueOp(op){ pendingOps.push(op); writeJSON(PENDING_KEY, pendingOps); renderAll(); }
+  function queueOp(op){
+    if(!op.opId) op.opId = cryptoId();
+    if(!pendingOps.some(x=>x.opId===op.opId)) pendingOps.push(op);
+    writeJSON(PENDING_KEY, pendingOps); renderAll();
+  }
+  function unqueueOp(opId){
+    const before = pendingOps.length;
+    pendingOps = pendingOps.filter(x=>x.opId!==opId);
+    if(pendingOps.length!==before){ writeJSON(PENDING_KEY, pendingOps); renderAll(); }
+  }
   /* ¿Este documento tiene algún cambio capturado aquí que todavía no se
      confirma guardado en la nube? Dos fuentes: la cola local (cuando
      Firebase ni siquiera está conectado) y la propia bandera de Firestore
@@ -1733,25 +1746,43 @@
     });
     return n;
   }
-  async function flushPending(){
+  /* ============ MODO SIN SEÑAL ============
+     Cada cambio se guarda primero en este teléfono y se manda a la nube SIN
+     esperar respuesta: sin señal, Firebase lo deja formado y lo sube solo en
+     cuanto regresa la conexión (aunque se cierre la página, porque lo guarda
+     en el teléfono). Antes se esperaba la respuesta de la nube y, sin señal,
+     los formularios se quedaban "pensando" y no se cerraban.
+     Si el teléfono no deja a Firebase guardar su copia (persistenceOk=false),
+     el cambio se apunta además en la cola propia (pendingOps) hasta que la
+     nube lo confirme, y se vuelve a mandar al abrir la página o al volver la señal. */
+  function cloudWrite(op){
+    if(!db){ queueOp(op); return; }
+    if(!op.opId) op.opId = cryptoId();
+    const ref = db.collection(op.col).doc(op.id);
+    let p;
+    if(op.type==='set') p = ref.set(op.data);
+    else if(op.type==='update') p = ref.update(op.data).catch(e=> (e && e.code==='not-found') ? ref.set(op.data, {merge:true}) : Promise.reject(e));
+    else p = ref.delete();
+    if(!persistenceOk) queueOp(op);
+    p.then(()=> unqueueOp(op.opId))
+     .catch(e=>{ console.error('cloudWrite', op, e); queueOp(op); });
+  }
+  function flushPending(){
     if(!db || !pendingOps.length) return;
+    if(navigator.onLine === false) return;
     const ops = pendingOps;
     pendingOps = [];
     writeJSON(PENDING_KEY, pendingOps);
-    for(const op of ops){
-      try{
-        if(op.type==='set') await db.collection(op.col).doc(op.id).set(op.data);
-        else if(op.type==='update'){
-          try{ await db.collection(op.col).doc(op.id).update(op.data); }
-          catch(e){ await db.collection(op.col).doc(op.id).set(op.data); }
-        } else if(op.type==='delete'){
-          await db.collection(op.col).doc(op.id).delete();
-        }
-      }catch(e){ console.error('flush op failed', op, e); queueOp(op); }
-    }
-    writeJSON(PENDING_KEY, pendingOps);
+    ops.forEach(op=> cloudWrite(op));
     renderAll();
   }
+  function updateConnBadge(){
+    if(!db){ setConn(false, hasLocalCache ? 'Sin conexión — usando copia local' : 'Sin conexión'); return; }
+    if(navigator.onLine === false) setConn(false, 'Sin señal — lo que captures se guarda aquí y se sube solo');
+    else setConn(true, 'Sincronizado en la nube (Firebase)');
+  }
+  window.addEventListener('offline', ()=>{ updateConnBadge(); renderAll(); });
+  window.addEventListener('online', ()=>{ updateConnBadge(); flushPending(); renderAll(); });
 
   async function saveDoc(col, id, data){
     if(!id) id = cryptoId();
@@ -1759,12 +1790,7 @@
     if(idx>-1) state[col][idx] = {id, ...data}; else state[col].push({id, ...data});
     writeJSON(STATE_CACHE_KEY, state);
     renderAll();
-    if(db){
-      try{ await db.collection(col).doc(id).set(data); }
-      catch(e){ console.error(e); queueOp({type:'set', col, id, data}); }
-    } else {
-      queueOp({type:'set', col, id, data});
-    }
+    cloudWrite({type:'set', col, id, data});
     return id;
   }
 
@@ -1784,24 +1810,14 @@
   async function patchDoc(col, id, patch){
     const idx = state[col].findIndex(x=>x.id===id);
     if(idx>-1){ state[col][idx] = {...state[col][idx], ...patch}; writeJSON(STATE_CACHE_KEY, state); renderAll(); }
-    if(db){
-      try{ await db.collection(col).doc(id).update(patch); }
-      catch(e){ console.error(e); queueOp({type:'update', col, id, data:patch}); }
-    } else {
-      queueOp({type:'update', col, id, data:patch});
-    }
+    cloudWrite({type:'update', col, id, data:patch});
   }
 
   async function deleteDoc(col, id){
     state[col] = state[col].filter(x=>x.id!==id);
     writeJSON(STATE_CACHE_KEY, state);
     renderAll();
-    if(db){
-      try{ await db.collection(col).doc(id).delete(); }
-      catch(e){ console.error(e); queueOp({type:'delete', col, id}); }
-    } else {
-      queueOp({type:'delete', col, id});
-    }
+    cloudWrite({type:'delete', col, id});
   }
 
   /* ============ PAPELERA (solo panel interno) ============
@@ -1828,8 +1844,7 @@
     writeJSON(TRASH_CACHE_KEY, trashEntries);
     if(currentTab==='trash') renderAll();
     if(db){
-      try{ await db.collection('trash').doc(entry.id).set(entry); }
-      catch(e){ console.error('moveToTrash', e); }
+      db.collection('trash').doc(entry.id).set(entry).catch(e=>console.error('moveToTrash', e));
     }
     await deleteDoc(col, id);
   }
@@ -1838,8 +1853,7 @@
     writeJSON(TRASH_CACHE_KEY, trashEntries);
     if(currentTab==='trash') renderAll();
     if(db){
-      try{ await db.collection('trash').doc(trashId).delete(); }
-      catch(e){ console.error('removeFromTrash', e); }
+      db.collection('trash').doc(trashId).delete().catch(e=>console.error('removeFromTrash', e));
     }
   }
   async function restoreFromTrash(trashId){
@@ -2983,8 +2997,9 @@
     const ordersPending = pendingCount('orders');
     const syncBanner = ordersPending ? `
       <div class="sync-banner">
-        ⏳ ${ordersPending} ${ordersPending===1?'cambio de órdenes':'cambios de órdenes'} sin confirmar en la nube todavía
-        — se ve aquí en este dispositivo, pero puede no haberle llegado aún a tu equipo.
+        ${navigator.onLine===false
+          ? `📵 Sin señal: ${ordersPending} ${ordersPending===1?'cambio guardado':'cambios guardados'} en este teléfono. Se suben solos en cuanto regrese la señal — no cierres sesión ni borres los datos del navegador.`
+          : `⏳ ${ordersPending} ${ordersPending===1?'cambio de órdenes':'cambios de órdenes'} sin confirmar en la nube todavía — se ve aquí en este dispositivo, pero puede no haberle llegado aún a tu equipo.`}
       </div>` : '';
     const mineCount = state.orders.filter(o=>isMine(o) && (o.currentStage!=='entregada' || labPending(o))).length;
     const filterBar = viewerName ? `
