@@ -258,6 +258,15 @@
     padding:14px 18px;border-bottom:1px solid var(--border);
   }
   .panel-head h3{font-size:15.5px;margin:0;font-weight:600;}
+  /* Flechita para contraer/abrir cada panel (solo al picarle a la flechita) */
+  .panel-head.has-collapse{gap:8px;}
+  .panel-head.has-collapse > :first-child{margin-right:auto;}
+  .panel-collapse-btn{flex:none;width:30px;height:30px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--ink-faint);font-size:12px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;padding:0;}
+  .panel-collapse-btn:hover{color:var(--ink);border-color:var(--ink-faint);}
+  .panel-collapse-btn .pc-arrow{display:inline-block;transition:transform .15s;}
+  .panel.panel-collapsed > :not(.panel-head){display:none !important;}
+  .panel.panel-collapsed > .panel-head{border-bottom:none;}
+  .panel.panel-collapsed .pc-arrow{transform:rotate(-90deg);}
 
   .attn-row{
     display:flex;align-items:center;gap:12px;padding:11px 18px;border-bottom:1px solid var(--border);font-size:13.5px;
@@ -2003,8 +2012,48 @@
     bindRowActions();
     refreshClientsDatalist();
     maybeNotifyToday();
+    enhanceCollapsiblePanels();
   }
   function renderCurrentTab(){ renderAll(); }
+  /* Cada panel lleva una flechita a la derecha de su encabezado: al picarle
+     se contrae (solo queda el título) y al picarle otra vez se abre. Si no
+     se toca, todo se ve normal. Se recuerda en este dispositivo cuáles
+     dejaste contraídos. */
+  const COLLAPSE_KEY = 'cg_collapsedPanels';
+  function loadCollapsed(){ try{ return new Set(JSON.parse(localStorage.getItem(COLLAPSE_KEY)||'[]')); }catch(e){ return new Set(); } }
+  function saveCollapsed(set){ try{ localStorage.setItem(COLLAPSE_KEY, JSON.stringify([...set])); }catch(e){} }
+  function panelKey(head){
+    const t = head.querySelector('h3, h2, .row-title') || head.firstElementChild || head;
+    return currentTab+'|'+(t.textContent||'').replace(/[\d·()]+/g,' ').replace(/\s+/g,' ').trim();
+  }
+  function enhanceCollapsiblePanels(){
+    const collapsed = loadCollapsed();
+    document.querySelectorAll('#content .panel').forEach(panel=>{
+      const head = Array.from(panel.children).find(el=>el.classList.contains('panel-head'));
+      if(!head || head.querySelector('.panel-collapse-btn')) return;
+      const key = panelKey(head);
+      head.classList.add('has-collapse');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'panel-collapse-btn';
+      btn.innerHTML = '<span class="pc-arrow">▼</span>';
+      const sync = ()=>{
+        const c = panel.classList.contains('panel-collapsed');
+        btn.title = c ? 'Abrir' : 'Contraer';
+        btn.setAttribute('aria-label', btn.title);
+        btn.setAttribute('aria-expanded', String(!c));
+      };
+      if(collapsed.has(key)) panel.classList.add('panel-collapsed');
+      sync();
+      btn.addEventListener('click', e=>{
+        e.preventDefault(); e.stopPropagation();
+        const now = loadCollapsed();
+        if(panel.classList.toggle('panel-collapsed')) now.add(key); else now.delete(key);
+        saveCollapsed(now); sync();
+      });
+      head.appendChild(btn);
+    });
+  }
   /* Lista de nombres de clientes ya registrados, para autocompletar el
      campo "Cliente" al capturar una orden (datalist nativo del navegador). */
   function refreshClientsDatalist(){
