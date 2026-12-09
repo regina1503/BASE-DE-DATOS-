@@ -2126,7 +2126,7 @@
     const attn = [];
     readyOrders.forEach(o=>attn.push({swatch:'accent',tag:'Orden',title:o.folio+' · '+o.client,meta:'lista para entregar'}));
     activeOrders.filter(o=>o.scheduledDate && (o.scheduledDate===TODAY || o.scheduledDate===addDays(1)) && ['girada','aceptada','campo'].includes(o.currentStage)).forEach(o=>attn.push({swatch:'accent',tag:'Trabajo',title:o.folio+' · '+o.client+(orderOwner(o)?' · '+orderOwner(o):''),meta:'se realiza '+relDay(o.scheduledDate)+schedTime(o)}));
-    state.orders.filter(o=>GAB_STAGES.includes(o.currentStage) && GAB_FLAGS[o.gabFlag]).forEach(o=>attn.push({swatch:'danger',tag:'Gabinete',title:o.folio+' · '+o.client,meta:GAB_FLAGS[o.gabFlag].slice(3).toLowerCase()+' (formato de entrega)'}));
+    state.orders.filter(o=>GAB_STAGES.includes(o.currentStage) && GAB_FLAGS[o.gabFlag]).forEach(o=>attn.push({swatch:'danger',tag:'Gabinete',title:o.folio+' · '+o.client,meta:o.gabFlag==='faltanDatos' ? 'falta: '+gabMissingText(o) : GAB_FLAGS[o.gabFlag].slice(3).toLowerCase()+' (formato de entrega)'}));
     state.orders.filter(o=>toDeliverTests(o).length).forEach(o=>attn.push({swatch:'accent',tag:'Entrega',title:o.folio+' · '+o.client,meta:deliverText(o)+' · lista para entregar'}));
     state.orders.filter(labPending).forEach(o=>attn.push({swatch:'accent',tag:'Lab',title:o.folio+' · '+o.client,meta:'sigue en laboratorio · faltan pruebas de '+joinLabels(labPendingTests(o))}));
     state.orders.filter(needsSampleCollection).forEach(o=>{
@@ -3033,7 +3033,22 @@
         .filter(o=> !g.only || g.only(o))
         .filter(o=> !ordersFilterMine || isMine(o))
         .sort(byClientThenDate)
-    })).filter(sec=> (!ordersFilterMine && !sec.group.hideEmpty) || sec.items.length);
+    })).map(sec=>{
+      if(sec.group.stages.includes('laboratorio')) sec.notes = labMissingDataOrders().filter(o=> !ordersFilterMine || isAssigned(o)).sort(byClientThenDate);
+      return sec;
+    }).filter(sec=> (!ordersFilterMine && !sec.group.hideEmpty) || sec.items.length || (sec.notes&&sec.notes.length));
+    const labNotesHtml = list=> (list&&list.length) ? `
+        <div style="margin:0 12px 10px;padding:10px 12px;border:1.5px solid var(--danger);border-radius:10px;background:var(--surface-2);">
+          <div style="font-weight:800;color:var(--danger);">📝 Nota de Gabinete: faltan datos · ${list.length}</div>
+          <div class="row-sub" style="margin:2px 0 6px;">Estas órdenes ya están en Gabinete, pero no se pueden terminar porque les faltan datos de laboratorio. Ábrela para ver el detalle.</div>
+          ${list.map(o=>`<div class="order-row" data-id="${o.id}" style="padding-left:0;padding-right:0;">
+            <span class="order-row-folio">${esc(o.folio)||'—'}</span>
+            <div class="order-row-main">
+              <div class="order-row-client">${esc(o.client)}${o.project?' · '+esc(o.project):''}</div>
+              <div class="row-sub"><span style="color:var(--danger);font-weight:700;">📝 Falta: ${esc(gabMissingText(o))}</span>${o.gabFlagBy?' · avisó '+esc(o.gabFlagBy):''}${o.assignedTo?' · 👷 '+esc(o.assignedTo):''}</div>
+            </div>
+          </div>`).join('')}
+        </div>` : '';
     if(ordersFilterMine && !sections.length){
       return syncBanner + filterBar + `<div class="panel"><div class="empty-state">
         <div class="glyph">✓</div>
@@ -3081,6 +3096,7 @@
           <h3>${sec.group.label}</h3>
           <span class="badge-count">${sec.items.length}</span>
         </div>
+        ${labNotesHtml(sec.notes)}
         ${sec.items.length
           ? (sec.group.stages.includes('gabinete')
               ? ((viewerIsGabineteOwner() && !sec.group.soil) ? gabineteRowsForOwner(sec.items, sec.group.stages.length>1) : gabineteRowsByPlace(sec.items, sec.group.stages.length>1))
@@ -3116,6 +3132,29 @@
     if(concreteHasFaltan(o)) return true;
     const pr = progressOf(o,'gab');
     return !!(pr && /falta/i.test(pr.note||''));
+  }
+  /* Lista de lo que falta (texto) para una orden marcada "Faltan datos":
+     la nota del botón 📝, las pruebas de concreto marcadas y la nota del
+     avance de Gabinete que diga "falta…". */
+  function gabMissingList(o){
+    const out = [];
+    if(o.gabFlag==='faltanDatos') out.push((o.gabFlagNote||'').trim() || '');
+    if(hasAgeTests(o)) concreteTestStatus(o).filter(t=>t.state==='faltan')
+      .forEach(t=> out.push('prueba de '+t.label+(t.notes.length?': '+t.notes.join('; '):'')));
+    const pr = progressOf(o,'gab');
+    if(pr && /falta/i.test(pr.note||'') && !out.includes(pr.note.trim())) out.push(pr.note.trim());
+    return out;
+  }
+  function gabMissingText(o){
+    const l = gabMissingList(o);
+    const known = l.filter(Boolean);
+    if(!l.length) return '';
+    return known.length ? known.join(' · ') : 'no se especificó qué (ábrela y escríbelo)';
+  }
+  /* Para el laboratorio: órdenes que ya pasaron a Gabinete y que Gabinete
+     marcó con datos faltantes. */
+  function labMissingDataOrders(){
+    return state.orders.filter(o=> GAB_STAGES.includes(o.currentStage) && gabFaltanDatos(o));
   }
   function gabineteRowsForOwner(items, showStageTag){
     /* Las de Mecánica de suelos son de Claudia: van aparte, al final. */
@@ -3241,7 +3280,8 @@
     } else if(showStageTag) subBits.push('🔬 '+esc(stageLabel(o.currentStage)));
     progressBadges(o).forEach(t=>subBits.push(`<span style="color:var(--accent);font-weight:600;">📈 ${esc(t)}</span>`));
     if(o.gabPrivNoEncuentro && viewerIsGabineteOwner()) subBits.push(`<span style="color:var(--warn);font-weight:600;">🔒 No la encuentro (privado)</span>`);
-    if(o.gabFlag && GAB_FLAGS[o.gabFlag]) subBits.push(`<span style="color:var(--danger);font-weight:600;">⚠ Gabinete: ${GAB_FLAGS[o.gabFlag]}</span>`);
+    if(o.gabFlag==='noEncuentro') subBits.push(`<span style="color:var(--danger);font-weight:600;">⚠ Gabinete: ${GAB_FLAGS.noEncuentro}</span>`);
+    if(GAB_STAGES.includes(o.currentStage) && gabFaltanDatos(o)) subBits.push(`<span style="color:var(--danger);font-weight:700;">📝 Falta: ${esc(gabMissingText(o))}</span>`);
     if(deliverText(o)) subBits.push(`<span style="color:var(--good);font-weight:600;">📄 ${esc(deliverText(o))}</span>`);
     if(dueBadge(o)) subBits.push(dueBadge(o));
     if(orderOwner(o)) subBits.push((isMine(o)?'⭐ ':'👷 ')+esc(orderOwner(o)));
@@ -3672,9 +3712,10 @@
       ${GAB_STAGES.includes(o.currentStage) ? `<div style="margin-top:12px;padding:12px;border:1.5px solid ${o.gabFlag?'var(--danger)':'var(--border)'};border-radius:10px;">
         <div style="font-weight:700;">📋 Formato de entrega (Gabinete)</div>
         ${o.gabFlag && GAB_FLAGS[o.gabFlag] ? `<div style="color:var(--danger);font-weight:600;margin:6px 0;">⚠ ${GAB_FLAGS[o.gabFlag]}${o.gabFlagBy?' — '+esc(o.gabFlagBy):''}</div>` : ''}
+        ${gabFaltanDatos(o) ? `<div style="margin:6px 0;padding:8px 10px;border-radius:8px;background:var(--surface-2);color:var(--danger);font-weight:700;">📝 Falta: ${esc(gabMissingText(o))}<div class="row-sub" style="font-weight:500;">Al laboratorio le aparece como nota en su sección. Cuando ya estén los datos, pícale a "✅ Ya se resolvió".</div></div>` : ''}
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
           <button class="btn btn-ghost btn-sm" data-gabflag="noEncuentro">🔎 No la encuentro</button>
-          <button class="btn btn-ghost btn-sm" data-gabflag="faltanDatos">📝 Faltan datos</button>
+          <button class="btn btn-ghost btn-sm" data-gabflag="faltanDatos">📝 ${o.gabFlag==='faltanDatos'?'Cambiar qué falta':'Faltan datos'}</button>
           ${o.gabFlag?`<button class="btn btn-ghost btn-sm" id="gabFlagClearBtn">✅ Ya se resolvió</button>`:''}
         </div>
         ${viewerIsGabineteOwner() ? `<div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border);">
@@ -3714,8 +3755,14 @@
       btn.onclick = async ()=>{
         const who = requirePersonName(); if(!who) return;
         const flag = btn.dataset.gabflag;
-        const events = [...(o.events||[]), {stage:o.currentStage, person:who, at:new Date().toISOString(), note:'Gabinete avisa: '+GAB_FLAGS[flag]}];
-        await patchDoc('orders', o.id, {gabFlag:flag, gabFlagBy:who, events});
+        let note = '';
+        if(flag==='faltanDatos'){
+          const ans = prompt('¿Qué datos faltan? (le llega como nota al laboratorio)\nEj. humedad de la cala 3, peso volumétrico, carga de ruptura', o.gabFlagNote||'');
+          if(ans===null) return;
+          note = ans.trim();
+        }
+        const events = [...(o.events||[]), {stage:o.currentStage, person:who, at:new Date().toISOString(), note:'Gabinete avisa: '+GAB_FLAGS[flag]+(note?' — '+note:'')}];
+        await patchDoc('orders', o.id, {gabFlag:flag, gabFlagBy:who, gabFlagNote:note, events});
         closeOrderModal();
       };
     });
@@ -3732,7 +3779,7 @@
     if(gfc) gfc.onclick = async ()=>{
       const who = requirePersonName(); if(!who) return;
       const events = [...(o.events||[]), {stage:o.currentStage, person:who, at:new Date().toISOString(), note:'Se resolvió: '+(GAB_FLAGS[o.gabFlag]||'')}];
-      await patchDoc('orders', o.id, {gabFlag:'', gabFlagBy:'', events});
+      await patchDoc('orders', o.id, {gabFlag:'', gabFlagBy:'', gabFlagNote:'', events});
       closeOrderModal();
     };
     const ftb = document.getElementById('finishTestBtn');
