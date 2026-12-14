@@ -928,12 +928,13 @@
     return arr.length>1 ? arr.slice(0,-1).join(', ')+' y '+arr[arr.length-1] : (arr[0]||'');
   }
   /* ============ PLAZOS DE ENTREGA ============
-     Cuenta desde el día de la visita (cuando se registra el trabajo de campo):
+     El plazo lo INICIA EL LABORATORIO con el botón "▶ Plazo inicia hoy" en el
+     detalle de la orden (ya no se cuenta desde la visita de campo):
        - Prioridad Alta (urgente): 24 horas.
        - Media / Baja (normal): 5 días.
-     Al registrar el trabajo de campo se pregunta "¿Necesitas más días?".
-     Las órdenes que ya pasaron por campo antes de que existiera esto y
-     llevan más de 10 días sin plazo, piden que alguien les ponga uno.
+     Después se puede pedir "¿Necesitas más días?". Si una orden lleva más de
+     10 días desde campo y nadie ha iniciado su plazo, se marca en rojo.
+     Concreto sigue igual: la fecha de entrega se escribe al registrar campo.
      El plazo se cumple cuando la orden queda lista para entregar al cliente
      (o ya entregada). */
   const DUE_DAYS_NORMAL = 5;
@@ -977,7 +978,7 @@
       if(!fd) return null; // todavía no se hace el trabajo de campo
       if(isConcreteOrder(o)) return {kind:'missing', since:daysSinceISO(fd), concrete:true};
       if(daysSinceISO(fd) > DUE_OLD_DAYS) return {kind:'missing', since:daysSinceISO(fd)};
-      dueAt = dueFrom(fd, o); implicit = true;
+      return {kind:'notStarted', since:daysSinceISO(fd)}; // laboratorio aún no inicia el plazo
     }
     const ms = new Date(dueAt).getTime() - Date.now();
     const days = Math.ceil(Math.abs(ms)/86400000);
@@ -990,9 +991,10 @@
   function dueBadge(o){
     const st = dueStatus(o);
     if(!st) return '';
-    const c = {late:'var(--danger)', today:'var(--danger)', soon:'var(--warn)', missing:'var(--danger)', ok:'var(--ink-soft)', met:'var(--good)', metLate:'var(--warn)'}[st.kind];
+    const c = {late:'var(--danger)', today:'var(--danger)', soon:'var(--warn)', missing:'var(--danger)', notStarted:'var(--ink-soft)', ok:'var(--ink-soft)', met:'var(--good)', metLate:'var(--warn)'}[st.kind];
     let t = '';
-    if(st.kind==='missing') t = st.concrete ? '⚠️ Concreto sin fecha de entrega — agrégala' : '⚠️ Sin plazo de entrega — ponle uno';
+    if(st.kind==='missing') t = st.concrete ? '⚠️ Concreto sin fecha de entrega — agrégala' : '⚠️ Plazo sin iniciar ('+st.since+' días desde campo)';
+    else if(st.kind==='notStarted') t = '⏸ Plazo sin iniciar';
     else if(st.kind==='late') t = '🔴 Plazo vencido hace '+(st.days<=1 && st.hours<24 ? st.hours+' h' : st.days+' día'+(st.days===1?'':'s'));
     else if(st.kind==='today') t = '⏰ Vence en '+st.hours+' h';
     else if(st.kind==='soon') t = '🟠 Entrega: '+fmtDue(st.dueAt,o);
@@ -3079,7 +3081,7 @@
           <h3>⏱ Órdenes sin plazo o con plazo vencido</h3>
           <span class="badge-count">${dueList.length}</span>
         </div>
-        <div class="row-sub" style="padding:0 18px 8px">Plazo desde el trabajo de campo: normal ${DUE_DAYS_NORMAL} días, Alta ${DUE_HOURS_URGENT} horas. Las que llevan más de ${DUE_OLD_DAYS} días sin plazo necesitan que alguien les ponga uno — ábrela y pícale a "Poner plazo de entrega".</div>
+        <div class="row-sub" style="padding:0 18px 8px">El plazo lo inicia laboratorio con "▶ Plazo inicia hoy": normal ${DUE_DAYS_NORMAL} días, Alta ${DUE_HOURS_URGENT} horas. Aquí salen las que llevan más de ${DUE_OLD_DAYS} días desde campo sin plazo iniciado y las vencidas.</div>
         ${dueList.map(o=>`<div class="order-row" data-id="${o.id}">
           <span class="order-row-folio">${esc(o.folio)||'—'}</span>
           <div class="order-row-main">
@@ -3749,6 +3751,15 @@
     if(next) document.getElementById('advanceOrderBtn').onclick = ()=>openAdvanceForm(o, next);
     const dsb = document.getElementById('dueSetBtn');
     if(dsb) dsb.onclick = ()=>openDueForm(o, 'set');
+    const dstb = document.getElementById('dueStartBtn');
+    if(dstb) dstb.onclick = async ()=>{
+      const who = requirePersonName(); if(!who) return;
+      const now = new Date().toISOString();
+      const dueAt = dueFrom(now, o, 0);
+      const events = [...(o.events||[]), {stage:o.currentStage, person:who, at:now, note:'Inició el plazo de entrega ('+dueBaseText(o)+'): entregar a más tardar '+fmtDue(dueAt,o)}];
+      await patchDoc('orders', o.id, {dueAt, dueStartAt:now, dueSetBy:who, dueExtraDays:0, events});
+      closeOrderModal();
+    };
     const dxb = document.getElementById('dueMoreBtn');
     if(dxb) dxb.onclick = ()=>openDueForm(o, 'more');
     document.querySelectorAll('[data-gabflag]').forEach(btn=>{
@@ -4059,20 +4070,24 @@
   function renderDueBox(o){
     const st = dueStatus(o);
     if(!st) return '';
-    const border = {late:'var(--danger)', today:'var(--danger)', missing:'var(--danger)', soon:'var(--warn)', ok:'var(--border)', met:'var(--good)', metLate:'var(--warn)'}[st.kind];
+    const border = {late:'var(--danger)', today:'var(--danger)', missing:'var(--danger)', notStarted:'var(--accent)', soon:'var(--warn)', ok:'var(--border)', met:'var(--good)', metLate:'var(--warn)'}[st.kind];
     let title = '', sub = '', btn = '';
-    if(st.kind==='missing'){
-      title = st.concrete ? '⚠️ Orden de concreto sin fecha de entrega' : '⚠️ Esta orden no tiene plazo de entrega';
-      sub = st.concrete ? 'Agrega la fecha en que se entregará al cliente (según sus pruebas de 7, 14 y 28 días).'
-                        : `Lleva ${st.since} días desde el trabajo de campo. Pon en cuántos días se entrega.`;
-      btn = `<button class="btn btn-accent btn-sm" id="dueSetBtn" style="margin-top:8px">${st.concrete?'📅 Agregar fecha de entrega':'⏱ Poner plazo de entrega'}</button>`;
+    if(st.kind==='missing' && st.concrete){
+      title = '⚠️ Orden de concreto sin fecha de entrega';
+      sub = 'Agrega la fecha en que se entregará al cliente (según sus pruebas de 7, 14 y 28 días).';
+      btn = `<button class="btn btn-accent btn-sm" id="dueSetBtn" style="margin-top:8px">📅 Agregar fecha de entrega</button>`;
+    } else if(st.kind==='missing' || st.kind==='notStarted'){
+      title = st.kind==='missing' ? '⚠️ El plazo de entrega no se ha iniciado' : '⏸ Plazo de entrega sin iniciar';
+      sub = `El laboratorio inicia el plazo cuando empieza a trabajar la orden: ${dueBaseText(o)} a partir de ese momento`
+          + (st.since ? ` · lleva ${st.since} día${st.since===1?'':'s'} desde campo` : '') + '.';
+      btn = `<button class="btn btn-accent btn-sm" id="dueStartBtn" style="margin-top:8px">▶ Plazo inicia hoy</button>`;
     } else if(st.kind==='met' || st.kind==='metLate'){
       title = st.kind==='met' ? '✅ Se cumplió el plazo' : '⚠️ Se terminó fuera de plazo';
       sub = `Plazo: ${fmtDue(st.dueAt,o)} · quedó lista: ${fmtDateTime(st.reachedAt)}`;
     } else {
       title = st.kind==='late' ? '🔴 Plazo vencido' : st.kind==='today' ? '⏰ Vence en '+st.hours+' horas' : '⏱ Plazo de entrega';
       sub = `Entregar a más tardar: <strong>${fmtDue(st.dueAt,o)}</strong>`
-          + (st.implicit ? ` (${dueBaseText(o)} desde el trabajo de campo)` : '')
+          + (o.dueStartAt ? ` (${dueBaseText(o)} desde que laboratorio lo inició el ${fmtDateTime(o.dueStartAt)})` : '')
           + (o.dueExtraDays ? ` · incluye ${o.dueExtraDays} día${o.dueExtraDays===1?'':'s'} extra` : '');
       btn = `<button class="btn btn-ghost btn-sm" id="dueMoreBtn" style="margin-top:8px">${isConcreteOrder(o)?'📅 Cambiar fecha de entrega':'➕ ¿Necesitas más días?'}</button>`;
     }
@@ -4186,6 +4201,56 @@
     };
     setTimeout(()=>daysEl.focus(),10);
   }
+  /* Al registrar el trabajo de campo: calas y capa de cada servicio de
+     Compactación en campo que lleve la orden. */
+  function campoCompactionHtml(o){
+    const svcs = orderServices(o);
+    const idx = svcs.map((n,i)=>isCompactionService(n)?i:-1).filter(i=>i>=0);
+    if(!idx.length) return '';
+    const many = idx.length>1;
+    return `<div class="field" id="campoComp" style="border:1.5px solid var(--accent);border-radius:10px;padding:12px;">
+      <label>🧱 Compactación en campo</label>
+      <div class="row-sub" style="margin-bottom:6px">¿Cuántas calas se hicieron y en qué capa?</div>
+      ${idx.map(i=>{
+        const d = (o.serviceDetails||[])[i]||{};
+        return `<div class="campo-comp-row" data-i="${i}" style="display:flex;gap:6px;margin-bottom:6px;align-items:center;flex-wrap:wrap;">
+          ${many ? `<span class="row-sub" style="min-width:18px;">${i+1}.</span>` : ''}
+          <label style="margin:0;display:flex;align-items:center;gap:4px;">Calas <input type="number" min="1" step="1" inputmode="numeric" class="cc-calas" value="${esc(d.calas||'')}" placeholder="#" style="width:70px;" required></label>
+          <select class="cc-capa" style="flex:1;min-width:130px;" required>
+            <option value="">— Capa —</option>
+            ${COMPACTION_LAYERS.map(c=>`<option value="${c}" ${c===d.capa?'selected':''}>${c}</option>`).join('')}
+          </select>
+          <input type="text" class="cc-otro" value="${esc(d.capaOtro||'')}" placeholder="¿Cuál capa?" style="flex:1;min-width:110px;${d.capa==='Otro'?'':'display:none;'}">
+        </div>`;
+      }).join('')}
+    </div>`;
+  }
+  function bindCampoCompaction(){
+    document.querySelectorAll('#campoComp .campo-comp-row').forEach(row=>{
+      const sel = row.querySelector('.cc-capa'), otro = row.querySelector('.cc-otro');
+      sel.addEventListener('change', ()=>{ const on = sel.value==='Otro'; otro.style.display = on?'':'none'; if(on) otro.focus(); });
+    });
+  }
+  /* null = falta algo (no guardar); undefined = la orden no lleva compactación. */
+  function readCampoCompaction(o){
+    const rows = [...document.querySelectorAll('#campoComp .campo-comp-row')];
+    if(!rows.length) return undefined;
+    const details = orderServices(o).map((n,i)=> ({...(((o.serviceDetails||[])[i])||{})}));
+    const texts = [];
+    for(const row of rows){
+      const i = Number(row.dataset.i);
+      const calas = parseInt(row.querySelector('.cc-calas').value,10);
+      const capa = row.querySelector('.cc-capa').value;
+      const otro = row.querySelector('.cc-otro').value.trim();
+      if(!(calas>0)){ alert('Escribe cuántas calas se hicieron.'); row.querySelector('.cc-calas').focus(); return null; }
+      if(!capa){ alert('Elige la capa (Base, Terreno natural, Subrasante u Otro).'); row.querySelector('.cc-capa').focus(); return null; }
+      if(capa==='Otro' && !otro){ alert('Escribe cuál capa.'); row.querySelector('.cc-otro').focus(); return null; }
+      const d = {calas, capa}; if(capa==='Otro') d.capaOtro = otro;
+      details[i] = d;
+      texts.push('Compactación: '+compactionText(d));
+    }
+    return {details, text: texts.join(' · ')};
+  }
   function openAdvanceForm(o, stage){
     closeOrderModal();
     modalTitle.textContent = 'Registrar: ' + stage.label;
@@ -4209,14 +4274,15 @@
              <div class="row-sub" style="margin-bottom:6px">Es orden de concreto: escribe cuándo se entregará, según sus pruebas de 7, 14 y 28 días.</div>
              <input id="f_dueDate" type="date" required min="${TODAY}">
            </div>`
-        : dueQuestionHtml(o, 'Se cuenta desde la fecha y hora de arriba (día de la visita).')) : ''}
+        : `<div class="row-sub" style="margin:-4px 0 12px">⏱ El plazo de entrega (${dueBaseText(o)}) lo inicia el laboratorio con el botón "▶ Plazo inicia hoy".</div>`) : ''}
+      ${stage.key==='campo' ? campoCompactionHtml(o) : ''}
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" id="cancelBtn">Cancelar</button>
         <button type="submit" class="btn btn-accent">Guardar</button>
       </div>`;
     overlay.hidden = false;
     document.getElementById('cancelBtn').onclick = closeModal;
-    if(stage.key==='campo' && !isConcreteOrder(o)) bindDueQuestion(o, ()=>{ const v = document.getElementById('f_at').value; return v ? new Date(v).toISOString() : new Date().toISOString(); }, 0);
+    if(stage.key==='campo') bindCampoCompaction();
     modalForm.onsubmit = async (e)=>{
       e.preventDefault();
       const person = document.getElementById('f_person').value;
@@ -4229,18 +4295,19 @@
       const events = [...(o.events||[]), {stage:stage.key, person, at, note}];
       let finalStage = stage.key;
       const duePatch = {};
+      if(stage.key==='campo'){
+        const comp = readCampoCompaction(o); if(comp===null) return;
+        if(comp){
+          duePatch.serviceDetails = comp.details;
+          events[events.length-1].note = (note?note+' · ':'') + comp.text;
+        }
+      }
       if(stage.key==='campo' && isConcreteOrder(o)){
         const ymd = document.getElementById('f_dueDate').value;
         if(!ymd){ alert('Agrega la fecha de entrega.'); return; }
         duePatch.dueAt = dateEndIso(ymd);
         duePatch.dueSetBy = person;
-        events[events.length-1].note = (note?note+' · ':'') + 'Fecha de entrega (concreto): '+fmtDate(ymd);
-      } else if(stage.key==='campo'){
-        const extra = readDueExtra(); if(extra===null) return;
-        duePatch.dueAt = dueFrom(at, o, extra.days);
-        duePatch.dueExtraDays = extra.days;
-        duePatch.dueSetBy = person;
-        events[events.length-1].note = (note?note+' · ':'') + 'Plazo de entrega: '+fmtDue(duePatch.dueAt,o)+(extra.days?' (+'+extra.days+' día'+(extra.days===1?'':'s')+(extra.why?': '+extra.why:'')+')':'');
+        { const cur = events[events.length-1].note; events[events.length-1].note = (cur?cur+' · ':'') + 'Fecha de entrega (concreto): '+fmtDate(ymd); }
       }
       /* Cuando laboratorio confirma que terminó, la orden pasa directo a
          Gabinete sin que nadie tenga que darle otro clic. */
@@ -4572,7 +4639,8 @@
       const list = doc ? orderServices(doc) : [];
       const initial = list.length ? list : [f.default || f.options[0]];
       const dets = (doc && Array.isArray(doc.serviceDetails)) ? doc.serviceDetails : [];
-      return `<div class="field" id="svcEditor" data-initial='${esc(JSON.stringify(initial))}' data-dets='${esc(JSON.stringify(dets))}'>
+      const pastCampo = !!(doc && (doc.events||[]).some(ev=>ev.stage==='campo'));
+      return `<div class="field" id="svcEditor" data-initial='${esc(JSON.stringify(initial))}' data-dets='${esc(JSON.stringify(dets))}' data-comp='${pastCampo?'1':''}'>
         <label>${f.label}</label>
         <div id="svcList"></div>
         <button type="button" class="btn btn-ghost btn-sm" id="svcAddBtn" style="margin-top:6px;">+ Agregar otro servicio</button>
@@ -4607,11 +4675,47 @@
     /* El campo "cliente" sugiere autocompletar con clientes ya registrados
        (datalist, se llena en renderAll) para no terminar con el mismo
        cliente escrito de dos formas distintas. */
-    const clientList = f.key==='client' ? ' list="clientNamesDatalist"' : '';
-    return `<div class="field"><label for="f_${f.key}">${f.label}</label>
-      <input id="f_${f.key}" type="${f.type}" value="${esc(val)}" placeholder="${f.placeholder||''}" ${req}${clientList}>
+    const sug = SUGGEST_KEYS.includes(f.key) ? ` data-suggest="${f.key}" autocomplete="off"` : '';
+    return `<div class="field" style="position:relative;"><label for="f_${f.key}">${f.label}</label>
+      <input id="f_${f.key}" type="${f.type}" value="${esc(val)}" placeholder="${f.placeholder||''}" ${req}${sug}>
       </div>`;
   }
+  /* ---- Sugerencias al escribir (cliente, obra, quién gira la orden) ----
+     Antes el cliente usaba un <datalist>, que en muchos celulares no se
+     muestra, y lo demás dependía del autocompletar de cada navegador (por eso
+     en la computadora salían nombres y en el teléfono no). Ahora la lista sale
+     de lo que ya está guardado en la base de datos, igual en todos lados. */
+  const SUGGEST_KEYS = ['requestedBy','client','project'];
+  function suggestNorm(t){ return String(t||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim(); }
+  function suggestValues(key){
+    const vals = (state.orders||[]).map(o=>o[key]);
+    if(key==='client') (state.clients||[]).forEach(c=>vals.push(c.name));
+    const seen = new Map();
+    vals.forEach(v=>{ v = String(v||'').trim(); if(v && !seen.has(suggestNorm(v))) seen.set(suggestNorm(v), v); });
+    return [...seen.values()].sort((a,b)=>a.localeCompare(b));
+  }
+  let suggestBox = null;
+  function closeSuggest(){ if(suggestBox){ suggestBox.remove(); suggestBox = null; } }
+  function showSuggest(inp){
+    closeSuggest();
+    const q = suggestNorm(inp.value);
+    const all = suggestValues(inp.dataset.suggest);
+    const list = all.filter(v=> !q || suggestNorm(v).includes(q)).filter(v=> suggestNorm(v)!==q).slice(0,8);
+    if(!list.length) return;
+    const box = document.createElement('div');
+    box.className = 'suggest-box';
+    box.style.cssText = 'position:absolute;left:0;right:0;z-index:50;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:var(--shadow);max-height:240px;overflow:auto;margin-top:2px;';
+    box.innerHTML = list.map(v=>`<button type="button" class="suggest-item" style="display:block;width:100%;text-align:left;padding:10px 12px;border:0;background:none;color:var(--ink);font:inherit;cursor:pointer;border-bottom:1px solid var(--border);">${esc(v)}</button>`).join('');
+    box.querySelectorAll('.suggest-item').forEach((b,i)=>{
+      /* pointerdown para que el toque gane antes de que el input pierda el foco */
+      b.addEventListener('pointerdown', (e)=>{ e.preventDefault(); inp.value = list[i]; inp.dispatchEvent(new Event('input',{bubbles:true})); closeSuggest(); });
+    });
+    inp.insertAdjacentElement('afterend', box);
+    suggestBox = box;
+  }
+  document.addEventListener('input', (e)=>{ const t = e.target; if(t && t.dataset && t.dataset.suggest && e.isTrusted) showSuggest(t); });
+  document.addEventListener('focusin', (e)=>{ const t = e.target; if(t && t.dataset && t.dataset.suggest) showSuggest(t); else if(!(t && t.closest && t.closest('.suggest-box'))) closeSuggest(); });
+  document.addEventListener('focusout', (e)=>{ const t = e.target; if(t && t.dataset && t.dataset.suggest) setTimeout(closeSuggest, 150); });
   /* ---- Avance (sin cambiar de etapa) en laboratorio y en gabinete ---- */
   function progressAreas(o){
     const areas = [];
@@ -4658,8 +4762,10 @@
     return o.serviceType ? [o.serviceType] : [];
   }
   /* ---- Compactación en campo: número de calas y capa ----
-     Solo ese servicio pregunta, en una línea corta debajo del servicio,
-     cuántas calas y en qué capa (Base, Terreno natural, Subrasante u Otro).
+     Se pregunta al registrar el TRABAJO DE CAMPO (quien va a la obra sabe
+     cuántas calas hizo y en qué capa: Base, Terreno natural, Subrasante u
+     Otro). Al girar la orden ya no se pregunta. En "Editar datos de la
+     orden" solo aparece para corregir, cuando la orden ya pasó por campo.
      Se guarda en o.serviceDetails[i], alineado con o.services[i]. */
   const COMPACTION_SERVICE = 'Compactación en campo';
   const COMPACTION_LAYERS = ['Base','Terreno natural','Subrasante','Otro'];
@@ -4688,6 +4794,7 @@
     vals.forEach((v,i)=>{ if(!dets[i] || typeof dets[i]!=='object') dets[i] = {}; });
     const hidden = document.getElementById('f_serviceType');
     const listEl = document.getElementById('svcList');
+    const showComp = box.dataset.comp==='1'; // calas/capa: solo para corregir después de campo
     function sync(){ hidden.value = vals.filter(Boolean).join(' + '); }
     function compRow(i){
       const d = dets[i]||{};
@@ -4705,7 +4812,7 @@
         <span class="row-sub" style="min-width:18px;">${i+1}.</span>
         <select class="svc-select" data-i="${i}" style="flex:1;min-width:0;">${opts.map(o=>`<option value="${esc(o)}" ${o===v?'selected':''}>${esc(o)}</option>`).join('')}${v && !opts.includes(v) ? `<option value="${esc(v)}" selected>${esc(v)}</option>` : ''}</select>
         ${vals.length>1 ? `<button type="button" class="btn btn-sm btn-danger-text" data-svc-remove="${i}">Quitar</button>` : ''}
-      </div>${isCompactionService(v) ? compRow(i) : ''}`).join('');
+      </div>${showComp && isCompactionService(v) ? compRow(i) : ''}`).join('');
       listEl.querySelectorAll('.svc-select').forEach(sel=> sel.addEventListener('change', ()=>{ vals[Number(sel.dataset.i)] = sel.value; draw(); sync(); }));
       listEl.querySelectorAll('[data-svc-remove]').forEach(b=> b.addEventListener('click', ()=>{ const i=Number(b.dataset.svcRemove); vals.splice(i,1); dets.splice(i,1); draw(); sync(); }));
       listEl.querySelectorAll('.svc-calas').forEach(inp=> inp.addEventListener('input', ()=>{ dets[Number(inp.dataset.i)].calas = inp.value; }));
