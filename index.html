@@ -822,8 +822,8 @@
       const per = ss.map(s=>{
         if(!s.collected) return {state:'recolectar'};
         if(!s[key]) return {state:'lab', due: s.collectedAt ? isoPlusDays(s.collectedAt, from) : null};
-        if(s[key+'Gab']==='falta') return {state:'faltan', note:s[key+'GabNote']||''};
         if(s[key+'Del']) return {state:'entregada'};
+        if(s[key+'Gab']==='falta') return {state:'faltan', note:s[key+'GabNote']||''};
         if(s[key+'Gab']==='ok') return {state:'lista'};
         return {state:'revisar'};
       });
@@ -2128,7 +2128,7 @@
     const attn = [];
     readyOrders.forEach(o=>attn.push({swatch:'accent',tag:'Orden',title:o.folio+' · '+o.client,meta:'lista para entregar'}));
     activeOrders.filter(o=>o.scheduledDate && (o.scheduledDate===TODAY || o.scheduledDate===addDays(1)) && ['girada','aceptada','campo'].includes(o.currentStage)).forEach(o=>attn.push({swatch:'accent',tag:'Trabajo',title:o.folio+' · '+o.client+(orderOwner(o)?' · '+orderOwner(o):''),meta:'se realiza '+relDay(o.scheduledDate)+schedTime(o)}));
-    state.orders.filter(o=>GAB_STAGES.includes(o.currentStage) && GAB_FLAGS[o.gabFlag]).forEach(o=>attn.push({swatch:'danger',tag:'Gabinete',title:o.folio+' · '+o.client,meta:o.gabFlag==='faltanDatos' ? 'falta: '+gabMissingText(o) : GAB_FLAGS[o.gabFlag].slice(3).toLowerCase()+' (formato de entrega)'}));
+    state.orders.filter(o=>GAB_STAGES.includes(o.currentStage) && GAB_FLAGS[o.gabFlag] && (o.gabFlag!=='faltanDatos' || gabFaltanDatos(o))).forEach(o=>attn.push({swatch:'danger',tag:'Gabinete',title:o.folio+' · '+o.client,meta:o.gabFlag==='faltanDatos' ? 'falta: '+gabMissingText(o) : GAB_FLAGS[o.gabFlag].slice(3).toLowerCase()+' (formato de entrega)'}));
     state.orders.filter(o=>toDeliverTests(o).length).forEach(o=>attn.push({swatch:'accent',tag:'Entrega',title:o.folio+' · '+o.client,meta:deliverText(o)+' · lista para entregar'}));
     state.orders.filter(labPending).forEach(o=>attn.push({swatch:'accent',tag:'Lab',title:o.folio+' · '+o.client,meta:'sigue en laboratorio · faltan pruebas de '+joinLabels(labPendingTests(o))}));
     state.orders.filter(needsSampleCollection).forEach(o=>{
@@ -3129,22 +3129,50 @@
   function gabPct(o){ const pr = progressOf(o,'gab'); return pr ? (Number(pr.pct)||0) : 0; }
   /* "Faltan datos" cuenta si se apretó el botón 📝 Faltan datos o si la
      nota del avance de Gabinete dice "falta…" (ej. "Faltan datos en humedad"). */
-  function gabFaltanDatos(o){
-    if(o.gabFlag==='faltanDatos') return true;
-    if(concreteHasFaltan(o)) return true;
+  /* Solo cuenta mientras la orden sigue en Gabinete ("Lista" / "Gabinete").
+     Si ya pasó a "Lista para entregar" o "Entregada al cliente", los datos
+     ya se resolvieron y deja de salir como nota para el laboratorio. Tampoco
+     cuenta un aviso o nota de avance anterior a la última entrega (entregas
+     parciales), ni una nota de avance al 100%. */
+  const GAB_MISSING_STAGES = ['lista','gabinete'];
+  function lastDeliveryAt(o){
+    let last = '';
+    (o.events||[]).forEach(ev=>{ if(ev.stage==='entregada' && (ev.at||'')>last) last = ev.at; });
+    return last;
+  }
+  function gabFlagAt(o){
+    let last = '';
+    (o.events||[]).forEach(ev=>{ if(/^Gabinete avisa: 📝/.test(ev.note||'') && (ev.at||'')>last) last = ev.at; });
+    return last;
+  }
+  function gabFlagActive(o){
+    if(o.gabFlag!=='faltanDatos') return false;
+    const del = lastDeliveryAt(o);
+    return !del || gabFlagAt(o) > del;
+  }
+  function gabProgressFalta(o){
     const pr = progressOf(o,'gab');
-    return !!(pr && /falta/i.test(pr.note||''));
+    if(!pr || !/falta/i.test(pr.note||'') || (Number(pr.pct)||0)>=100) return null;
+    const del = lastDeliveryAt(o);
+    if(del && (pr.at||'') <= del) return null;
+    return pr;
+  }
+  function gabFaltanDatos(o){
+    if(!GAB_MISSING_STAGES.includes(o.currentStage)) return false;
+    if(gabFlagActive(o)) return true;
+    if(concreteHasFaltan(o)) return true;
+    return !!gabProgressFalta(o);
   }
   /* Lista de lo que falta (texto) para una orden marcada "Faltan datos":
      la nota del botón 📝, las pruebas de concreto marcadas y la nota del
      avance de Gabinete que diga "falta…". */
   function gabMissingList(o){
     const out = [];
-    if(o.gabFlag==='faltanDatos') out.push((o.gabFlagNote||'').trim() || '');
+    if(gabFlagActive(o)) out.push((o.gabFlagNote||'').trim() || '');
     if(hasAgeTests(o)) concreteTestStatus(o).filter(t=>t.state==='faltan')
       .forEach(t=> out.push('prueba de '+t.label+(t.notes.length?': '+t.notes.join('; '):'')));
-    const pr = progressOf(o,'gab');
-    if(pr && /falta/i.test(pr.note||'') && !out.includes(pr.note.trim())) out.push(pr.note.trim());
+    const pr = gabProgressFalta(o);
+    if(pr && !out.includes(pr.note.trim())) out.push(pr.note.trim());
     return out;
   }
   function gabMissingText(o){
@@ -3156,7 +3184,7 @@
   /* Para el laboratorio: órdenes que ya pasaron a Gabinete y que Gabinete
      marcó con datos faltantes. */
   function labMissingDataOrders(){
-    return state.orders.filter(o=> GAB_STAGES.includes(o.currentStage) && gabFaltanDatos(o));
+    return state.orders.filter(o=> gabFaltanDatos(o));
   }
   function gabineteRowsForOwner(items, showStageTag){
     /* Las de Mecánica de suelos son de Claudia: van aparte, al final. */
@@ -3811,6 +3839,7 @@
       const target = (noPending || ['lista','gabinete','porEntregar'].includes(o.currentStage)) ? 'entregada' : o.currentStage;
       events.push({stage:target, person:who, at:new Date().toISOString(), note:'Se entregó: '+del.map(x=>'prueba de '+x).join(', ')+(noPending?'':' · sigue en laboratorio')});
       patch.events = events; patch.currentStage = target;
+      if(target==='entregada' && o.gabFlag==='faltanDatos'){ patch.gabFlag=''; patch.gabFlagBy=''; patch.gabFlagNote=''; }
       await patchDoc('orders', o.id, patch);
       closeOrderModal();
     };
@@ -4316,6 +4345,11 @@
         finalStage = 'gabinete';
       }
       const patch = {events, currentStage: finalStage, ...duePatch};
+      /* Si ya pasa a "Lista para entregar" o se entrega, el aviso de
+         "Faltan datos" ya no aplica: se quita solo. */
+      if((finalStage==='porEntregar' || finalStage==='entregada') && o.gabFlag==='faltanDatos'){
+        patch.gabFlag=''; patch.gabFlagBy=''; patch.gabFlagNote='';
+      }
       if(finalStage==='entregada'){
         /* lo que se entrega ahora queda marcado como ya entregado */
         patch.samples = (o.samples||[]).map(sm=>{
