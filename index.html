@@ -2701,7 +2701,7 @@
     {label:'Gabinete · Compactación en campo (Regina Contreras)', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>gabKind(o)==='compactacion'},
     {label:'Gabinete · Concreto (Regina Contreras)', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>gabKind(o)==='concreto'},
     {label:'Gabinete · Otros servicios (Regina Contreras)', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>gabKind(o)==='otros', hideEmpty:true},
-    {label:'Gabinete · Mecánica de suelos (Claudia Torres)', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>isSoilMechanicsOrder(o), soil:true},
+    {label:'Gabinete de Claudia Torres', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>gabDeClaudia(o), claudia:true},
     {label:'Lista para entregar al cliente (Claudia Torres)', color: stageInfo('porEntregar').color, stages:['porEntregar']},
     {label:'Entregada al cliente (Claudia Torres)', color: stageInfo('entregada').color,    stages:['entregada']}
   ];
@@ -2721,17 +2721,58 @@
   function isSoilMechanicsOrder(o){
     return !!o && (orderServices(o).some(x=>SOIL_MECHANICS_REGEX.test(x)) || SOIL_MECHANICS_REGEX.test(o.serviceType||''));
   }
-  /* En Gabinete las órdenes se dividen por tipo: Mecánica de suelos (de
-     Claudia), Concreto, Compactación en campo y el resto. Si una orden trae
+  /* En Gabinete las órdenes se dividen: las de Claudia (ver gabDeClaudia)
+     y, de las de Regina, Concreto, Compactación en campo y el resto. Si una orden trae
      concreto y compactación juntas, va con Concreto (lleva pruebas a 7/14/28). */
+  /* Gabinete de Claudia: las de Mecánica de suelos (siempre) y las que se le
+     pasaron a mano (gabOwner), sean del servicio que sean. */
+  function gabDeClaudia(o){ return isSoilMechanicsOrder(o) || sameName(o.gabOwner, DELIVERY_OWNER); }
   function gabKind(o){
-    if(isSoilMechanicsOrder(o)) return 'suelos';
+    if(gabDeClaudia(o)) return 'claudia';
     const txt = orderServices(o).join(' + ') || (o.serviceType||'');
     if(CONCRETE_SERVICE_REGEX.test(txt)) return 'concreto';
     if(/compactaci[oó]n en campo/i.test(txt)) return 'compactacion';
     return 'otros';
   }
-  function gabineteOwnerFor(o){ return isSoilMechanicsOrder(o) ? DELIVERY_OWNER : GABINETE_OWNER; }
+  function gabineteOwnerFor(o){ return gabDeClaudia(o) ? DELIVERY_OWNER : GABINETE_OWNER; }
+  /* Pasa el Gabinete de una orden a Claudia (o la regresa a Regina). */
+  async function setGabOwner(o, toClaudia, who){
+    const note = toClaudia ? 'Gabinete pasa a '+DELIVERY_OWNER : 'Gabinete regresa a '+GABINETE_OWNER;
+    const events = [...(o.events||[]), {stage:o.currentStage, person:who, at:new Date().toISOString(), note}];
+    await patchDoc('orders', o.id, {gabOwner: toClaudia ? DELIVERY_OWNER : '', events});
+  }
+  /* Estos botones solo le salen a Regina (viewerIsGabineteOwner).
+     Lista con casillas para pasar varias órdenes de una vez. */
+  function openGabOwnerForm(){
+    const who = requirePersonName(); if(!who) return;
+    const list = state.orders.filter(o=>['lista','gabinete'].includes(o.currentStage) && !isSoilMechanicsOrder(o)).sort(byClientThenDate);
+    const before = {};
+    list.forEach(o=>{ before[o.id] = gabDeClaudia(o); });
+    modalTitle.textContent = 'Pasar órdenes al Gabinete de Claudia';
+    modalForm.innerHTML = `
+      <div class="row-sub" style="margin-bottom:8px;">Palomea las que hará Claudia. Si le quitas la palomita a una, regresa a Regina. Las de Mecánica de suelos ya son de Claudia y no salen aquí.</div>
+      ${list.length ? list.map(o=>`<label style="display:flex;align-items:flex-start;gap:10px;padding:10px 0;border-top:1px solid var(--border);cursor:pointer;">
+        <input type="checkbox" data-gabowner="${esc(o.id)}" ${before[o.id]?'checked':''} style="width:20px;height:20px;flex:none;margin-top:2px;">
+        <span style="min-width:0;"><strong>${esc(o.folio)||'—'}</strong> · ${esc(o.client)}${o.project?' · '+esc(o.project):''}<span class="row-sub" style="display:block;">${esc(gabServiceKey(o))}</span></span>
+      </label>`).join('') : '<div class="empty-state" style="padding:20px"><p>No hay órdenes en Gabinete para pasar.</p></div>'}
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="cancelBtn">Cancelar</button>
+        ${list.length?'<button type="submit" class="btn btn-accent">Guardar</button>':''}
+      </div>`;
+    overlay.hidden = false;
+    document.getElementById('cancelBtn').onclick = closeModal;
+    modalForm.onsubmit = async (e)=>{
+      e.preventDefault();
+      const changes = [...modalForm.querySelectorAll('[data-gabowner]')]
+        .filter(c=> c.checked !== before[c.dataset.gabowner])
+        .map(c=>({id:c.dataset.gabowner, to:c.checked}));
+      closeModal();
+      for(const c of changes){
+        const cur = state.orders.find(x=>x.id===c.id);
+        if(cur) await setGabOwner(cur, c.to, who);
+      }
+    };
+  }
   function orderOwner(o){
     if(o.currentStage==='gabinete' || o.currentStage==='lista') return gabineteOwnerFor(o);
     if(o.currentStage==='porEntregar') return DELIVERY_OWNER;
@@ -3099,9 +3140,10 @@
           <span class="badge-count">${sec.items.length}</span>
         </div>
         ${labNotesHtml(sec.notes)}
+        ${(sec.group.claudia && viewerIsGabineteOwner()) ? `<div style="padding:8px 18px;"><button class="btn btn-ghost btn-sm" data-gabownerform>👉 Elegir órdenes para Claudia</button></div>` : ''}
         ${sec.items.length
           ? (sec.group.stages.includes('gabinete')
-              ? ((viewerIsGabineteOwner() && !sec.group.soil) ? gabineteRowsForOwner(sec.items, sec.group.stages.length>1) : gabineteRowsByPlace(sec.items, sec.group.stages.length>1))
+              ? ((viewerIsGabineteOwner() && !sec.group.claudia) ? gabineteRowsForOwner(sec.items, sec.group.stages.length>1) : gabineteRowsByPlace(sec.items, sec.group.stages.length>1))
               : orderRowsGrouped(sec.items, sec.group.stages.length>1, sec.group.stages.includes('laboratorio'), sec.group.stages.includes('porEntregar')))
           : `<div class="empty-state" style="padding:20px"><p>Sin órdenes en esta etapa.</p></div>`}
       </div>
@@ -3187,9 +3229,6 @@
     return state.orders.filter(o=> gabFaltanDatos(o));
   }
   function gabineteRowsForOwner(items, showStageTag){
-    /* Las de Mecánica de suelos son de Claudia: van aparte, al final. */
-    const deClaudia = items.filter(o=> isSoilMechanicsOrder(o));
-    items = items.filter(o=> !isSoilMechanicsOrder(o));
     const noEnc  = items.filter(o=> o.gabPrivNoEncuentro);
     const rest0  = items.filter(o=> !o.gabPrivNoEncuentro);
     const faltan = rest0.filter(o=> gabFaltanDatos(o));
@@ -3202,7 +3241,6 @@
     if(faltan.length) html += head('📝 Faltan datos', faltan.length, 'var(--danger)') + gabineteRowsByPlace(faltan, showStageTag);
     if(avance.length) html += head('📈 Con avance', avance.length, 'var(--accent)') + gabineteRowsByPlace(avance, showStageTag);
     if(resto.length)  html += ((noEnc.length||faltan.length||avance.length) ? head('🗂️ Sin avance todavía', resto.length, 'var(--ink-faint)') : '') + gabineteRowsByPlace(resto, showStageTag);
-    if(deClaudia.length) html += head('🧭 Mecánica de suelos · a cargo de Claudia', deClaudia.length, 'var(--ink-faint)') + gabineteRowsByPlace(deClaudia, showStageTag);
     return html;
   }
   /* Solo en Gabinete: las órdenes del mismo cliente y misma obra/lugar van
@@ -3335,6 +3373,7 @@
     </div>`;
   }
   function bindOrderCards(){
+    document.querySelectorAll('[data-gabownerform]').forEach(b=>{ b.onclick = openGabOwnerForm; });
     document.querySelectorAll('.order-row').forEach(el=>{
       el.addEventListener('click', ()=> openOrderDetail(el.dataset.id));
     });
@@ -3741,6 +3780,7 @@
       }
       ${GAB_STAGES.includes(o.currentStage) ? `<div style="margin-top:12px;padding:12px;border:1.5px solid ${o.gabFlag?'var(--danger)':'var(--border)'};border-radius:10px;">
         <div style="font-weight:700;">📋 Formato de entrega (Gabinete)</div>
+        ${(viewerIsGabineteOwner() && o.currentStage==='porEntregar') ? `<button class="btn btn-ghost btn-sm" id="backToGabBtn" style="margin-top:8px;">↩️ Me equivoqué: regresar a Gabinete</button>` : ''}
         ${o.gabFlag && GAB_FLAGS[o.gabFlag] ? `<div style="color:var(--danger);font-weight:600;margin:6px 0;">⚠ ${GAB_FLAGS[o.gabFlag]}${o.gabFlagBy?' — '+esc(o.gabFlagBy):''}</div>` : ''}
         ${gabFaltanDatos(o) ? `<div style="margin:6px 0;padding:8px 10px;border-radius:8px;background:var(--surface-2);color:var(--danger);font-weight:700;">📝 Falta: ${esc(gabMissingText(o))}<div class="row-sub" style="font-weight:500;">Al laboratorio le aparece como nota en su sección. Cuando ya estén los datos, pícale a "✅ Ya se resolvió".</div></div>` : ''}
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
@@ -3748,6 +3788,9 @@
           <button class="btn btn-ghost btn-sm" data-gabflag="faltanDatos">📝 ${o.gabFlag==='faltanDatos'?'Cambiar qué falta':'Faltan datos'}</button>
           ${o.gabFlag?`<button class="btn btn-ghost btn-sm" id="gabFlagClearBtn">✅ Ya se resolvió</button>`:''}
         </div>
+        ${(viewerIsGabineteOwner() && ['lista','gabinete'].includes(o.currentStage) && !isSoilMechanicsOrder(o)) ? `<div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border);">
+          <button class="btn btn-ghost btn-sm" id="gabOwnerBtn">${gabDeClaudia(o)?'↩️ Regresar a Regina':'👉 Pasar al Gabinete de Claudia'}</button>
+        </div>` : ''}
         ${viewerIsGabineteOwner() ? `<div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border);">
           <div class="row-sub" style="margin-bottom:6px;">🔒 Solo para ti${o.gabPrivNoEncuentro?' — <strong style="color:var(--warn);">marcada como "no la encuentro"</strong>':''} (los demás no lo ven)</div>
           <button class="btn btn-ghost btn-sm" id="gabPrivNoEncBtn">${o.gabPrivNoEncuentro?'✅ Ya la encontré':'🔒 No la encuentro (privado)'}</button>
@@ -3805,6 +3848,20 @@
         closeOrderModal();
       };
     });
+    const btg = document.getElementById('backToGabBtn');
+    if(btg) btg.onclick = async ()=>{
+      const who = requirePersonName(); if(!who) return;
+      if(!confirm('¿Regresar la orden '+(o.folio||'')+' de "Lista para entregar" a Gabinete?')) return;
+      const events = [...(o.events||[]), {stage:'gabinete', person:who, at:new Date().toISOString(), note:'Regresó a Gabinete: se había pasado a "Lista para entregar" por error.'}];
+      await patchDoc('orders', o.id, {currentStage:'gabinete', events});
+      closeOrderModal();
+    };
+    const gob = document.getElementById('gabOwnerBtn');
+    if(gob) gob.onclick = async ()=>{
+      const who = requirePersonName(); if(!who) return;
+      await setGabOwner(o, !gabDeClaudia(o), who);
+      closeOrderModal();
+    };
     const privBtn = document.getElementById('gabPrivNoEncBtn');
     if(privBtn) privBtn.onclick = async ()=>{
       /* No se agrega al historial de la orden para que nadie más lo vea. */
