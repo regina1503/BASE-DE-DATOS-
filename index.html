@@ -264,7 +264,7 @@
   .panel-collapse-btn{flex:none;width:30px;height:30px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--ink-faint);font-size:12px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;padding:0;}
   .panel-collapse-btn:hover{color:var(--ink);border-color:var(--ink-faint);}
   .panel-collapse-btn .pc-arrow{display:inline-block;transition:transform .15s;}
-  .panel.panel-collapsed > :not(.panel-head){display:none !important;}
+  .panel.panel-collapsed:not(.panel-forced-open) > :not(.panel-head){display:none !important;}
   .panel.panel-collapsed > .panel-head{border-bottom:none;}
   .panel.panel-collapsed .pc-arrow{transform:rotate(-90deg);}
 
@@ -371,6 +371,12 @@
   .order-row-stalled:hover{filter:brightness(0.97);}
   .order-row-mine{border-left:3px solid var(--accent);}
   .order-filter-bar{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;}
+  .order-chip{border:1px solid var(--border);background:var(--surface);color:var(--ink);border-radius:999px;padding:8px 13px;font:inherit;font-size:13.5px;font-weight:600;cursor:pointer;}
+  .order-chip b{margin-left:4px;font-weight:700;color:var(--ink-faint);}
+  .order-chip.active{background:var(--accent);border-color:var(--accent);color:#fff;}
+  .order-chip.active b{color:#fff;}
+  /* al buscar, o si la etapa elegida es una sola sección, se ve abierta aunque esté contraída */
+  .orders-open .panel-collapse-btn{display:none;}
 
   .modal.wide{max-width:600px;}
   .order-meta{padding-bottom:12px;border-bottom:1px solid var(--border);margin-bottom:14px;}
@@ -1161,6 +1167,7 @@
   let viewerName = readJSON(VIEWER_KEY, null);
   let ordersFilterMine = false;
   let ordersSearchText = '';
+  let ordersChip = 'todo'; // botón de etapa elegido en Órdenes
   /* Periodo elegido en Finanzas para filtrar los gastos: 'month' | 'lastMonth' | 'year' | 'all'. */
   let financePeriod = 'month';
 
@@ -2694,17 +2701,31 @@
 
   /* ============ ÓRDENES (secciones apiladas, con Laboratorio agrupado) ============ */
   const ORDER_GROUPS = [
-    {label:'Orden girada',         color: stageInfo('girada').color,       stages:['girada']},
-    {label:'Aceptada',             color: stageInfo('aceptada').color,     stages:['aceptada']},
-    {label:'Trabajo de campo',     color: stageInfo('campo').color,        stages:['campo']},
-    {label:'Laboratorio',          color: stageInfo('laboratorio').color,  stages:['laboratorio','analisis']},
-    {label:'Gabinete · Compactación en campo (Regina Contreras)', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>gabKind(o)==='compactacion'},
-    {label:'Gabinete · Concreto (Regina Contreras)', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>gabKind(o)==='concreto'},
-    {label:'Gabinete · Otros servicios (Regina Contreras)', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>gabKind(o)==='otros', hideEmpty:true},
-    {label:'Gabinete de Claudia Torres', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>gabDeClaudia(o), claudia:true},
-    {label:'Lista para entregar al cliente (Claudia Torres)', color: stageInfo('porEntregar').color, stages:['porEntregar']},
-    {label:'Entregada al cliente (Claudia Torres)', color: stageInfo('entregada').color,    stages:['entregada']}
+    {chip:'nuevas', label:'Orden girada',         color: stageInfo('girada').color,       stages:['girada']},
+    {chip:'nuevas', label:'Aceptada',             color: stageInfo('aceptada').color,     stages:['aceptada']},
+    {chip:'campo', label:'Trabajo de campo',     color: stageInfo('campo').color,        stages:['campo']},
+    {chip:'laboratorio', label:'Laboratorio',          color: stageInfo('laboratorio').color,  stages:['laboratorio','analisis']},
+    {chip:'gabinete', label:'Gabinete · Compactación en campo (Regina Contreras)', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>gabKind(o)==='compactacion'},
+    {chip:'gabinete', label:'Gabinete · Concreto (Regina Contreras)', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>gabKind(o)==='concreto'},
+    {chip:'gabinete', label:'Gabinete · Otros servicios (Regina Contreras)', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>gabKind(o)==='otros', hideEmpty:true},
+    {chip:'gabinete', label:'Gabinete de Claudia Torres', color: stageInfo('gabinete').color, stages:['lista','gabinete'], only:o=>gabDeClaudia(o), claudia:true},
+    {chip:'porEntregar', label:'Lista para entregar al cliente (Claudia Torres)', color: stageInfo('porEntregar').color, stages:['porEntregar']},
+    {chip:'entregada', label:'Entregada al cliente (Claudia Torres)', color: stageInfo('entregada').color,    stages:['entregada'], only:o=>!isArchivedOrder(o)},
+    {chip:'archivo', label:'Archivo · entregadas hace más de 30 días', color: 'var(--ink-faint)', stages:['entregada'], only:o=>isArchivedOrder(o)}
   ];
+  /* Botones de arriba: cada uno enseña solo las órdenes de esa etapa. */
+  const ORDER_CHIPS = [
+    ['todo','Ver todo'], ['nuevas','Nuevas'], ['campo','Campo'], ['laboratorio','Laboratorio'],
+    ['gabinete','Gabinete'], ['porEntregar','Por entregar'], ['entregada','Entregadas'], ['archivo','🗄️ Archivo']
+  ];
+  /* Archivo: entregada hace más de 30 días, sin pruebas pendientes ni por
+     entregar. Se calcula solo (no cambia nada en la orden ni se borra). */
+  const ARCHIVE_DAYS = 30;
+  function isArchivedOrder(o){
+    if(o.currentStage!=='entregada' || labPending(o) || toDeliverTests(o).length) return false;
+    const at = lastDeliveryAt(o) || orderLastAt(o);
+    return !!at && (Date.now() - new Date(at).getTime()) > ARCHIVE_DAYS*86400000;
+  }
   /* Gabinete es trabajo de Regina Contreras Ruiz: mientras una orden está
      en Gabinete, aparece a su nombre (en lugar de quien la hizo en campo o
      laboratorio) y le sale en su agenda y en su carga de trabajo. */
@@ -3133,8 +3154,14 @@
         </div>`).join('')}
       </div>` : '';
     const searchBox = `<div class="order-filter-bar"><input id="orderSearch" type="search" value="${esc(ordersSearchText)}" placeholder="🔎 Buscar orden por folio, cliente u obra…" style="flex:1;min-width:200px;padding:9px 12px;border:1px solid var(--border);border-radius:8px;font:inherit;background:var(--surface);color:var(--ink);"></div>`;
-    return syncBanner + filterBar + searchBox + renderBreakPanel() + duePanel + readyPanel + sections.map(sec=>`
-      <div class="panel">
+    const chipCount = key=> sections.filter(x=> key==='todo' ? x.group.chip!=='archivo' : x.group.chip===key)
+      .reduce((ids,x)=>{ x.items.forEach(o=>ids.add(o.id)); return ids; }, new Set()).size;
+    const chipBar = `<div class="order-filter-bar" role="group" aria-label="Etapas">${ORDER_CHIPS.map(([k,label])=>
+      `<button type="button" class="order-chip ${ordersChip===k?'active':''}" data-orderchip="${k}" aria-pressed="${ordersChip===k}">${label}<b>${chipCount(k)}</b></button>`).join('')}</div>`;
+    /* data-chips dice en qué botones se ve cada bloque; bindOrderCards los muestra u oculta. */
+    const block = (chips, html)=> html ? `<div data-chips="${chips}">${html}</div>` : '';
+    return syncBanner + filterBar + searchBox + chipBar + '<div id="ordersBlocks">' + block('todo laboratorio', renderBreakPanel()) + block('todo', duePanel) + block('todo porEntregar', readyPanel) + sections.map(sec=>`
+      <div class="panel" data-section data-chips="${sec.group.chip==='archivo'?'':'todo '}${sec.group.chip}">
         <div class="panel-head" style="border-left:4px solid ${sec.group.color};">
           <h3>${sec.group.label}</h3>
           <span class="badge-count">${sec.items.length}</span>
@@ -3147,7 +3174,7 @@
               : orderRowsGrouped(sec.items, sec.group.stages.length>1, sec.group.stages.includes('laboratorio'), sec.group.stages.includes('porEntregar')))
           : `<div class="empty-state" style="padding:20px"><p>Sin órdenes en esta etapa.</p></div>`}
       </div>
-    `).join('');
+    `).join('') + `</div><div class="empty-state" id="ordersNone" hidden><p></p></div>`;
   }
   /* Órdenes del mismo cliente juntas; los clientes van ordenados por su
      movimiento más reciente y, dentro de cada cliente, lo más nuevo primero. */
@@ -3399,9 +3426,36 @@
         /* al buscar se abren los grupos comprimidos; al borrar la búsqueda vuelven como estaban */
         document.querySelectorAll('.client-group-body').forEach(b=>{ b.style.display = (q || expandedClientGroups.has(b.dataset.gid)) ? '' : 'none'; });
         document.querySelectorAll('.order-row').forEach(r=>{ r.style.display = (!q || r.textContent.toLowerCase().includes(q)) ? '' : 'none'; });
+        /* Buscando: se busca en todas las etapas y en el Archivo, y solo quedan
+           las secciones con resultados. Sin buscar: solo la etapa elegida. */
+        let shown = 0;
+        const blocks = [...document.querySelectorAll('#ordersBlocks > [data-chips]')];
+        blocks.forEach(b=>{
+          const on = q ? [...b.querySelectorAll('.order-row')].some(r=>r.style.display!=='none') : b.dataset.chips.split(' ').includes(ordersChip);
+          b.style.display = on ? '' : 'none';
+          if(on && b.hasAttribute('data-section')) shown++;
+        });
+        const wrap = document.getElementById('ordersBlocks');
+        if(wrap){
+          const open = !!q || (ordersChip!=='todo' && shown===1);
+          wrap.classList.toggle('orders-open', open);
+          wrap.querySelectorAll('.panel').forEach(x=>x.classList.toggle('panel-forced-open', open));
+        }
+        const none = document.getElementById('ordersNone');
+        if(none){
+          none.hidden = blocks.some(b=>b.style.display!=='none');
+          none.firstElementChild.textContent = q ? 'Ninguna orden coincide con tu búsqueda.' : 'No hay órdenes en esta etapa.';
+        }
+        document.querySelectorAll('[data-orderchip]').forEach(c=>{
+          const act = !q && c.dataset.orderchip===ordersChip;
+          c.classList.toggle('active', act); c.setAttribute('aria-pressed', String(act));
+        });
       };
       osb.addEventListener('input', applySearch);
-      if(ordersSearchText) applySearch();
+      document.querySelectorAll('[data-orderchip]').forEach(c=>{
+        c.onclick = ()=>{ ordersChip = c.dataset.orderchip; osb.value = ''; applySearch(); };
+      });
+      applySearch();
     }
     document.querySelectorAll('[data-orderfilter]').forEach(btn=>{
       btn.addEventListener('click', ()=>{
